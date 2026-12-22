@@ -1,7 +1,7 @@
 """
 Shared pytest fixtures for ic-file-registry integration tests.
 
-Starts a local PocketIC replica, builds and deploys the canister once
+Starts the local network (icp-cli, PocketIC), builds and deploys the canister once
 per test session, then tears everything down.
 
 Usage:
@@ -10,22 +10,24 @@ Usage:
 
 import json
 import os
+import re
 import subprocess
-import time
+import tempfile
 
 import pytest
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 CANISTER_NAME = "ic_file_registry"
+DID_PATH = os.path.join(REPO_ROOT, "ic_file_registry.did")
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _dfx(args, cwd=REPO_ROOT, check=True, timeout=120, input=None):
+def _icp(args, cwd=REPO_ROOT, check=True, timeout=120, input=None):
     result = subprocess.run(
-        ["dfx"] + args,
+        ["icp"] + args,
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -34,36 +36,60 @@ def _dfx(args, cwd=REPO_ROOT, check=True, timeout=120, input=None):
     )
     if check and result.returncode != 0:
         raise RuntimeError(
-            f"dfx {' '.join(args)} failed:\n"
+            f"icp {' '.join(args)} failed:\n"
             f"stdout: {result.stdout[-500:]}\n"
             f"stderr: {result.stderr[-500:]}"
         )
     return result
 
 
+def candid_text(value):
+    """``value`` as a Candid text literal (the JSON payloads hold quotes)."""
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def call_raw(method, arg, update=False):
+    """Call a method with a Candid argument and return icp's Candid text reply."""
+    # The argument goes through a file: a chunk is larger than one
+    # command-line argument may be. The wasm carries no Candid interface, so
+    # icp is given the .did to name the fields of a reply.
+    with tempfile.NamedTemporaryFile("w", suffix=".txt") as f:
+        f.write(arg)
+        f.flush()
+        cmd = ["canister", "call", CANISTER_NAME, method,
+               "--args-file", f.name, "--candid", DID_PATH]
+        if not update:
+            cmd.append("--query")
+        return _icp(cmd).stdout
+
+
 def call_canister(method, args=None, update=False):
-    """Call a canister method and return the parsed JSON response."""
-    cmd = ["canister", "call"]
-    if not update:
-        cmd.append("--query")
-    cmd.append(CANISTER_NAME)
-    cmd.append(method)
-    if args is not None:
-        cmd.append(f'("{args}")')
-    result = _dfx(cmd)
-    return _parse(result.stdout)
+    """Call a method that takes and returns JSON text; return the parsed reply."""
+    arg = "()" if args is None else f"({candid_text(args)})"
+    return _parse(call_raw(method, arg, update))
+
+
+_TEXT_REPLY = re.compile(r'\(\s*"(.*)",?\s*\)', re.S)
+_ESCAPE = re.compile(r"\\(u\{[0-9a-fA-F]+\}|.)", re.S)
+_ESCAPED = {"n": "\n", "t": "\t", "r": "\r"}
+
+
+def _unescape(match):
+    escape = match.group(1)
+    if escape.startswith("u{"):
+        return chr(int(escape[2:-1], 16))
+    return _ESCAPED.get(escape, escape)
 
 
 def _parse(output):
-    """Parse dfx Candid text output: (\"JSON\") -> dict/list."""
-    text = output.strip()
-    if text.startswith('("') and text.endswith('")'):
-        inner = text[2:-2].replace('\\"', '"').replace("\\\\", "\\").replace("\\n", "\n")
-        return json.loads(inner)
-    # May be returned as unquoted text in some dfx versions
+    """A reply of one text, ("<json>",), as the JSON value it holds."""
+    match = _TEXT_REPLY.fullmatch(output.strip())
+    if not match:
+        return output.strip()
+    text = _ESCAPE.sub(_unescape, match.group(1))
     try:
-        return json.loads(text.strip('()').strip('"'))
-    except Exception:
+        return json.loads(text)
+    except ValueError:
         return text
 
 
@@ -73,30 +99,12 @@ def _parse(output):
 
 @pytest.fixture(scope="session")
 def replica():
-    """Start a local PocketIC replica for the test session."""
-    # Configure a persistent local network so all dfx calls resolve the same replica
-    dfx_config_dir = os.path.expanduser("~/.config/dfx")
-    os.makedirs(dfx_config_dir, exist_ok=True)
-    networks_json = os.path.join(dfx_config_dir, "networks.json")
-    wrote = False
-    if not os.path.exists(networks_json):
-        with open(networks_json, "w") as f:
-            json.dump({"local": {"type": "persistent", "replica": {"subnet_type": "system"}}}, f)
-        wrote = True
-
-    _dfx(["start", "--clean", "--background", "--pocketic"],
-         cwd="/tmp", timeout=300,
-         check=False)  # may already be running
-    time.sleep(3)
+    """Start the project's local network (PocketIC) for the test session."""
+    _icp(["network", "start", "-d"], timeout=300, check=False)  # may already be running
 
     yield "local"
 
-    _dfx(["stop"], cwd="/tmp", check=False)
-    if wrote:
-        try:
-            os.remove(networks_json)
-        except OSError:
-            pass
+    _icp(["network", "stop"], check=False)
 
 
 @pytest.fixture(scope="session")
@@ -104,7 +112,7 @@ def canister(replica):
     """Build and deploy ic_file_registry once for the whole test session."""
     # Build WASM
     env = os.environ.copy()
-    env["CANISTER_CANDID_PATH"] = os.path.join(REPO_ROOT, "ic_file_registry.did")
+    env["CANISTER_CANDID_PATH"] = DID_PATH
     result = subprocess.run(
         ["python3", "-m", "basilisk", CANISTER_NAME, "src/main.py"],
         cwd=REPO_ROOT,
@@ -117,6 +125,6 @@ def canister(replica):
         pytest.fail(f"Build failed:\n{result.stderr[-1000:]}")
 
     # Deploy
-    _dfx(["deploy", CANISTER_NAME], timeout=120)
+    _icp(["deploy", CANISTER_NAME, "--yes"], timeout=300)
 
     yield CANISTER_NAME

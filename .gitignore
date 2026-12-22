@@ -1,4 +1,4 @@
-.dfx/
+.icp/cache/
 .basilisk/
 node_modules/
 dist/

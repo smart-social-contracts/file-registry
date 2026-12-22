@@ -27,7 +27,7 @@ deploy: build-backend
 
 # Mainnet deploy.
 deploy-ic: build-backend
-	icp deploy --network ic
+	icp deploy -e ic
 
 test:
 	pytest -q
