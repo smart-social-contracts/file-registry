@@ -56,7 +56,7 @@ def call_raw(method, arg, update=False):
     with tempfile.NamedTemporaryFile("w", suffix=".txt") as f:
         f.write(arg)
         f.flush()
-        cmd = ["canister", "call", CANISTER_NAME, method,
+        cmd = ["canister", "call", CANISTER_NAME, method, "-e", "local",
                "--args-file", f.name, "--candid", DID_PATH]
         if not update:
             cmd.append("--query")
@@ -100,7 +100,10 @@ def _parse(output):
 @pytest.fixture(scope="session")
 def replica():
     """Start the project's local network (PocketIC) for the test session."""
-    _icp(["network", "start", "-d"], timeout=300, check=False)  # may already be running
+    started = _icp(["network", "start", "-d"], timeout=300, check=False)
+    # A network left running by an earlier session is fine; any other failure is not.
+    if started.returncode != 0 and "is already running" not in started.stdout + started.stderr:
+        pytest.fail(f"icp network start failed:\n{(started.stdout + started.stderr)[-1000:]}")
 
     yield "local"
 
@@ -125,6 +128,7 @@ def canister(replica):
         pytest.fail(f"Build failed:\n{result.stderr[-1000:]}")
 
     # Deploy
-    _icp(["deploy", CANISTER_NAME, "--yes"], timeout=300)
+    # -e local: icp also reads the environment from ICP_ENVIRONMENT, which could name mainnet.
+    _icp(["deploy", CANISTER_NAME, "-e", "local", "--yes"], timeout=300)
 
     yield CANISTER_NAME
