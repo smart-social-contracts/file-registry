@@ -1,7 +1,7 @@
 """
 Integration tests for ic-file-registry canister.
 
-Requires a running local dfx replica and the canister deployed.
+Requires the local network (icp-cli) and the canister deployed.
 The `canister` fixture (conftest.py) handles both automatically.
 
 Run with:
@@ -11,10 +11,11 @@ Run with:
 import base64
 import hashlib
 import json
+import re
 
 import pytest
 
-from .conftest import call_canister
+from .conftest import call_canister, call_raw, candid_text
 
 
 # ---------------------------------------------------------------------------
@@ -241,16 +242,25 @@ class TestChunkedUpload:
             assert result.get("ok") is True
             assert result["uploaded"] == i + 1
 
+        # finalize does not hash the file; it records the hash the uploader gives.
+        sha256 = hashlib.sha256(content).hexdigest()
         final = call_canister("finalize_chunked_file",
-                              json.dumps({"namespace": namespace, "path": path}),
+                              json.dumps({"namespace": namespace, "path": path, "sha256": sha256}),
                               update=True)
         assert final.get("ok") is True
         assert final["size"] == len(content)
-        assert final["sha256"] == hashlib.sha256(content).hexdigest()
+        assert final["sha256"] == sha256
 
-        # Verify content
-        got = call_canister("get_file", json.dumps({"namespace": namespace, "path": path}))
-        assert base64.b64decode(got["content_b64"]) == content
+        # Read it back the way large files are read: get_file would encode all
+        # 1.2 MB at once, which is more than one query may compute.
+        got = b""
+        while True:
+            chunk = call_canister("get_file_chunk", json.dumps(
+                {"namespace": namespace, "path": path, "offset": len(got)}))
+            got += base64.b64decode(chunk["content_b64"])
+            if chunk["eof"]:
+                break
+        assert got == content
         _delete_ns(namespace)
 
     def test_finalize_missing_chunk_returns_error(self, canister):
@@ -293,14 +303,22 @@ class TestRegistryConfig:
 # ---------------------------------------------------------------------------
 
 class TestHttpRequest:
+    def _http(self, method, path):
+        # http_request answers every query with upgrade = true, so a gateway
+        # asks again with an update call: the response is in http_request_update.
+        reply = call_raw(
+            "http_request_update",
+            f"(record {{ method = {candid_text(method)}; url = {candid_text(path)}; "
+            'headers = vec {}; body = blob "" })',
+            update=True,
+        )
+        return {
+            "status_code": int(re.search(r"status_code = (\d+)", reply).group(1)),
+            "headers": re.findall(r'record \{ "([^"]*)"; "([^"]*)" \}', reply),
+        }
+
     def _http_get(self, path):
-        req = json.dumps({
-            "method": "GET",
-            "url": f"/{path}",
-            "headers": [],
-            "body": "",
-        })
-        return call_canister("http_request", req)
+        return self._http("GET", f"/{path}")
 
     def test_root_returns_namespaces_json(self, canister):
         result = self._http_get("")
@@ -323,11 +341,5 @@ class TestHttpRequest:
         assert result["status_code"] == 404
 
     def test_options_preflight(self, canister):
-        req = json.dumps({
-            "method": "OPTIONS",
-            "url": "/any/path",
-            "headers": [],
-            "body": "",
-        })
-        result = call_canister("http_request", req)
+        result = self._http("OPTIONS", "/any/path")
         assert result["status_code"] == 204

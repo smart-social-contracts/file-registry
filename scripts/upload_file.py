@@ -23,28 +23,48 @@ import base64
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
+import tempfile
 
 CHUNK_SIZE = 500_000  # 500 KB per chunk (safe below 2 MB message limit)
 
 
-def dfx_call(canister_id: str, method: str, arg: str, network: str = "local") -> str:
-    cmd = [
-        "dfx", "canister", "call",
-        "--network", network,
-        canister_id, method,
-        f'("{arg}")',
-    ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+def icp_call(canister: str, method: str, arg: str, network: str = "local") -> str:
+    """Call `method` with one JSON text argument and return the text it replies."""
+    candid_arg = '("' + arg.replace("\\", "\\\\").replace('"', '\\"') + '")'
+    # A canister id is reached on a network (-n), a canister name in an environment (-e).
+    target = ["-n", network] if canister.endswith("-cai") else ["-e", network]
+    # The argument goes through a file: a chunk is larger than one command-line
+    # argument may be.
+    with tempfile.NamedTemporaryFile("w", suffix=".txt") as f:
+        f.write(candid_arg)
+        f.flush()
+        cmd = ["icp", "canister", "call", canister, method, "--args-file", f.name, *target]
+        result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         print(f"ERROR: {result.stderr}", file=sys.stderr)
         sys.exit(1)
-    # Strip Candid wrapper: ("...") -> ...
-    out = result.stdout.strip()
-    if out.startswith('("') and out.endswith('")'):
-        out = out[2:-2].replace('\\"', '"').replace("\\n", "\n")
-    return out
+    return _reply_text(result.stdout)
+
+
+_TEXT_REPLY = re.compile(r'\(\s*"(.*)",?\s*\)', re.S)
+_ESCAPE = re.compile(r"\\(u\{[0-9a-fA-F]+\}|.)", re.S)
+_ESCAPED = {"n": "\n", "t": "\t", "r": "\r"}
+
+
+def _unescape(match) -> str:
+    escape = match.group(1)
+    if escape.startswith("u{"):
+        return chr(int(escape[2:-1], 16))
+    return _ESCAPED.get(escape, escape)
+
+
+def _reply_text(output: str) -> str:
+    """The text of a ("...",) reply, as icp prints it."""
+    match = _TEXT_REPLY.fullmatch(output.strip())
+    return _ESCAPE.sub(_unescape, match.group(1)) if match else output.strip()
 
 
 def upload_single(canister_id: str, namespace: str, path: str,
@@ -59,7 +79,7 @@ def upload_single(canister_id: str, namespace: str, path: str,
             "content_b64": base64.b64encode(file_bytes).decode("ascii"),
             "content_type": content_type,
         })
-        raw = dfx_call(canister_id, "store_file", payload, network)
+        raw = icp_call(canister_id, "store_file", payload, network)
         result = json.loads(raw)
         if "error" in result:
             print(f"FAILED: {result['error']}")
@@ -80,7 +100,7 @@ def upload_single(canister_id: str, namespace: str, path: str,
                 "data_b64": base64.b64encode(chunk).decode("ascii"),
                 "content_type": content_type,
             })
-            raw = dfx_call(canister_id, "store_file_chunk", payload, network)
+            raw = icp_call(canister_id, "store_file_chunk", payload, network)
             result = json.loads(raw)
             if "error" in result:
                 print(f"  chunk {i}: FAILED: {result['error']}")
@@ -89,7 +109,7 @@ def upload_single(canister_id: str, namespace: str, path: str,
 
         # Finalize
         payload = json.dumps({"namespace": namespace, "path": path})
-        raw = dfx_call(canister_id, "finalize_chunked_file", payload, network)
+        raw = icp_call(canister_id, "finalize_chunked_file", payload, network)
         result = json.loads(raw)
         if "error" in result:
             print(f"  finalize FAILED: {result['error']}")

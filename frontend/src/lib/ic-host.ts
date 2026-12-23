@@ -1,4 +1,4 @@
-/** True when the app is served from a local icp-cli / dfx-style host. */
+/** True when the app is served from a local icp-cli host. */
 export function isLocalHost(): boolean {
   return (
     typeof window !== 'undefined' &&
@@ -7,7 +7,7 @@ export function isLocalHost(): boolean {
 }
 
 /** IC HTTP boundary/gateway URL. icp-cli's local network uses the page port
- * (typically 8000); older dfx setups used 4943. */
+ * (typically 8000). */
 export function icHost(): string {
   if (!isLocalHost()) return 'https://icp-api.io';
   const port = typeof window !== 'undefined' ? window.location.port || '8000' : '8000';
