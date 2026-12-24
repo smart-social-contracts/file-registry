@@ -50,7 +50,7 @@ same method with other arguments.
 | update_namespace | refused | refused | refused | refused | refused | refused | refused | refused | allowed | controller only |
 | delete_namespace | refused | refused | refused | refused | refused | refused | refused | refused | allowed | controller only |
 | grant_publish | refused | refused | refused | refused | refused | allowed | refused | refused | allowed | a granter, for a version namespace of a package the grantee publishes |
-| set_namespace_approval | refused | refused | refused | refused | refused | refused | allowed | refused | open Q3: code allows | approver; the README does not list the method |
+| set_namespace_approval | refused | refused | refused | refused | refused | refused | allowed | refused | allowed | an approver; a controller's record names the controller, whom realms do not trust by default |
 | revoke_publish | refused | refused | refused | refused | refused | refused | refused | refused | allowed | controller only |
 | store_file_chunk | refused | refused | allowed | refused | allowed | refused | refused | refused | allowed | publisher or controller |
 | store_file_chunk [registry records] | invalid | invalid | invalid | invalid | invalid | invalid | invalid | invalid | invalid | namespace `""`, path `_acl.json` |
@@ -62,8 +62,7 @@ same method with other arguments.
 
 ## Open questions
 
-- **Q3.** `set_namespace_approval` is not in the README. Its docstring allows a controller as well as an approver. A
-  controller's approval names the controller as approver, which realms do not trust by default.
+None.
 
 ## Decided
 
@@ -72,3 +71,5 @@ same method with other arguments.
   another namespace's folder, and a new namespace may not contain one that holds files.
 - **Q2** (24 Dec): an approval ends with any write to the namespace, whatever hash the write states. It is bound to each
   file's version as well as its hash; one recorded without versions counts as not approved.
+- **Q3** (24 Dec): a controller may record an approval; realms trust only the approvers they list. The README lists
+  the method.

@@ -72,6 +72,11 @@ is never resolved as latest. (Issue [#3](https://github.com/smart-social-contrac
 
 A controller makes a canister a granter with `grant_publish {"namespace": "_granters", "principal": "<canister id>"}`.
 
+### Approver or controller
+| Method | Args | Description |
+|---|---|---|
+| `set_namespace_approval(args)` | `{namespace, status: "approved"\|"rejected", notes?}` | Record a decision on every file of the namespace at its current version and hash (see [Hashes and approvals](#hashes-and-approvals)). The approver is a principal on the `_approvers` ACL (the marketplace). A controller may record one too; the record names the caller as approver, and realms trust only the approvers they list. |
+
 ### Controller-only
 | Method | Args | Description |
 |---|---|---|
