@@ -233,10 +233,26 @@ def _load_meta(namespace: str) -> dict:
 
 
 def _save_meta(namespace: str, meta: dict):
+    """Write a namespace's file index. Every write or delete of a file comes through here, so it also ends the
+    namespace's approval."""
     ns_dir = os.path.join(REGISTRY_DIR, namespace)
     os.makedirs(ns_dir, exist_ok=True)
     with open(_meta_path(namespace), "w") as f:
         f.write(json.dumps(meta))
+    _end_approval(namespace)
+
+
+def _end_approval(namespace: str):
+    """Mark the namespace's approval record ended, for good: only a new set_namespace_approval brings it back.
+
+    Comparing versions alone would not do, since a deleted file starts again at version 1.
+    """
+    approvals = _load_approvals()
+    record = approvals.get(namespace)
+    if record and record.get("status") != "ended":
+        record["status"] = "ended"
+        record["ended_at"] = ic.time()
+        _save_approvals(approvals)
 
 
 def _versions_dir(namespace: str, path: str) -> str:
@@ -1122,6 +1138,7 @@ def delete_namespace(args: text) -> text:
         os.remove(_meta_path(namespace))
     except FileNotFoundError:
         pass
+    _end_approval(namespace)  # a namespace made later under this name starts unapproved
 
     del namespaces[namespace]
     _save_namespaces(namespaces)
@@ -1286,10 +1303,6 @@ def _assembly_path(namespace: str, path: str) -> str:
     return os.path.join(CHUNKS_DIR, f"{_staging_key(namespace, path)}__assembly")
 
 
-def _upload_key(namespace: str, path: str) -> str:
-    return f"{namespace}/{path}"
-
-
 def _move_file(src: str, dst: str) -> None:
     """Move src to dst. Prefer a metadata-only rename; fall back to a streamed
     copy if the WASI runtime lacks os.replace/os.rename (some builds do)."""
@@ -1309,7 +1322,7 @@ def _move_file(src: str, dst: str) -> None:
     os.remove(src)
 
 
-# In-memory state for chunked uploads in progress, keyed by "namespace/path".
+# In-memory state for chunked uploads in progress, keyed by _staging_key(namespace, path).
 # This lives in the canister's Wasm heap, which persists between messages within
 # a single canister version — so we assemble the file incrementally as chunks
 # arrive, instead of re-reading the whole (potentially multi-MB) blob in one
@@ -1322,8 +1335,9 @@ def _move_file(src: str, dst: str) -> None:
 # uploader states, unchecked, and replies mark it with sha256_source "uploader".
 # A consumer that needs a hash it can trust computes it over the bytes it read
 # (Casals checks the installed WASM's `module_hash`; a realm hashes the code it
-# fetched). An approval does not rest on that hash alone: it holds only while
-# every file is at the version it was approved at, so any write ends it.
+# fetched). An approval does not rest on that hash: any write or delete of a
+# file in the namespace, and deleting the namespace, marks its approval record
+# ended, and only a new set_namespace_approval gives it back.
 _active_uploads = {}
 
 
@@ -1362,7 +1376,7 @@ def store_file_chunk(args: text) -> text:
         return json.dumps({"error": f"Invalid base64: {e}"})
 
     _ensure_dirs()
-    key = _upload_key(namespace, path)
+    key = _staging_key(namespace, path)
     assembly = _assembly_path(namespace, path)
     st = _active_uploads.get(key)
 
@@ -1430,7 +1444,7 @@ def finalize_chunked_file(args: text) -> text:
     if err:
         return err
 
-    key = _upload_key(namespace, path)
+    key = _staging_key(namespace, path)
     st = _active_uploads.get(key)
     if st is None:
         return json.dumps({

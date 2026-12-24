@@ -509,6 +509,50 @@ class TestApprovalEndsWithAWrite(unittest.TestCase):
         self.assertTrue(self._store(self.APPROVED)["ok"])
         self.assertFalse(self._approved())
 
+    def test_delete_then_upload_again_ends_the_approval(self):
+        self.assertTrue(json.loads(_mod.delete_file(json.dumps({"namespace": self.NS, "path": "entry.py"})))["ok"])
+        self.assertFalse(self._approved())
+        self.assertTrue(self._chunked(b"print('replaced')\n", hashlib.sha256(self.APPROVED).hexdigest())["ok"])
+        self.assertFalse(self._approved())
+
+    def test_deleting_the_namespace_ends_the_approval_for_a_namespace_of_the_same_name(self):
+        _mock_ic.set_controller(True)
+        self.assertTrue(json.loads(_mod.delete_namespace(json.dumps({"namespace": self.NS})))["ok"])
+        self.assertTrue(self._store(self.APPROVED)["ok"])
+        payload = json.loads(_mod.get_namespace_approval(json.dumps({"namespace": self.NS})))
+        self.assertFalse(payload["approved"])
+        self.assertEqual(payload["status"], "ended")
+
+    def test_a_chunk_alone_changes_no_file_and_keeps_the_approval(self):
+        _mod.store_file_chunk(json.dumps({
+            "namespace": self.NS, "path": "entry.py", "chunk_index": 0, "total_chunks": 2,
+            "data_b64": base64.b64encode(b"half").decode(),
+        }))
+        self.assertTrue(self._approved())
+
+    def test_only_a_new_approval_brings_an_ended_one_back(self):
+        self.assertTrue(self._store(b"print('new')\n")["ok"])
+        self.assertFalse(self._approved())
+        self.assertTrue(self._store(self.APPROVED)["ok"])  # the approved bytes again: still ended
+        self.assertFalse(self._approved())
+        _mock_ic.set_caller("approver-principal")
+        _mod.set_namespace_approval(json.dumps({"namespace": self.NS, "status": "approved"}))
+        self.assertTrue(self._approved())
+
+    def test_two_uploads_never_share_their_progress(self):
+        _mock_ic.set_controller(True)
+
+        def chunk(namespace, path, index, total):
+            return json.loads(_mod.store_file_chunk(json.dumps({
+                "namespace": namespace, "path": path, "chunk_index": index, "total_chunks": total,
+                "data_b64": base64.b64encode(b"part").decode(),
+            })))
+
+        chunk("a", "b/c", 0, 2)
+        chunk("a/b", "c", 0, 1)
+        reply = json.loads(_mod.finalize_chunked_file(json.dumps({"namespace": "a", "path": "b/c"})))
+        self.assertIn("Incomplete upload", reply.get("error", ""))
+
     def test_a_chunked_upload_works_into_a_package_namespace(self):
         _mock_ic.set_controller(True)
         _mod.store_file_chunk(json.dumps({

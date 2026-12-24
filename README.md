@@ -92,10 +92,11 @@ bytes it stored (`store_file`). `"uploader"` means the registry kept the hash a 
 written before the field existed say `"unknown"`. A client that needs a hash it can trust computes it over the bytes
 it reads.
 
-`set_namespace_approval` records a decision for every file of a namespace at its current version and hash.
-`get_namespace_approval` reports `approved` only while each file is still at that version: any write to the namespace
-ends the approval, even one that states the same hash. An approval recorded before versions were kept counts as not
-approved.
+`set_namespace_approval` records a decision for every file of a namespace at its current version and hash. Any write
+or delete of a file in the namespace, and `delete_namespace`, marks the record `ended`, even a write of the same bytes
+or one that states the approved hash; only a new `set_namespace_approval` brings it back. `get_namespace_approval`
+reports `approved` only for a record that is not ended and whose files are still at their versions and hashes. An
+approval recorded before versions were kept counts as not approved.
 
 ## HTTP serving
 
