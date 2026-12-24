@@ -223,6 +223,7 @@ def _approval_get_payload(namespace: str, record: dict | None) -> dict:
         "approver": record.get("approver", ""),
         "approved_at": record.get("approved_at", 0),
         "file_count": len(snapshot),
+        "digest": record.get("digest", ""),
     }
 
 
@@ -1006,6 +1007,93 @@ def get_namespace_approval_icc(namespace: text) -> text:
 
 
 # ---------------------------------------------------------------------------
+# The package digest an approval names
+# ---------------------------------------------------------------------------
+#
+# What a realm's install computes over the files it takes from a package namespace (realms-gos
+# docs/architecture/trust-and-registry.md, "The package digest"), computed here over the bytes the registry holds: a
+# hash an uploader stated is never used. tests/fixtures/package-digest-vectors.json is the same file in realms-gos and
+# here, with the digests of four packages that both compute.
+
+PACKAGE_DIGEST_HEADER = "realms-gos/package-digest 1\n"
+# A realm takes at most these in one install and refuses a larger package (realms-gos api/extensions.py,
+# INSTALL_FILES_MAX and INSTALL_BYTES_MAX); the registry refuses to hash one, before it reads it.
+PACKAGE_FILES_MAX = 100
+PACKAGE_BYTES_MAX = 8_000_000
+_HASH_BLOCK = 1 << 20
+
+
+def _package_takes(path: str, manifest: dict) -> bool:
+    """Whether a realm's install takes the file ``path`` of a package whose manifest is ``manifest``: of a codex
+    (``"kind": "codex"``), ``manifest.json`` and ``backend/hooks.py``; of an extension, ``manifest.json``,
+    ``backend/entry.py`` when the manifest sets ``backend``, and every ``frontend/**`` file."""
+    if path == "manifest.json":
+        return True
+    if manifest.get("kind") == "codex":
+        return path == "backend/hooks.py"
+    return path.startswith("frontend/") or (path == "backend/entry.py" and bool(manifest.get("backend")))
+
+
+def _package_digest(namespace: str) -> Tuple[str | None, str | None]:
+    """``(digest, None)``: ``sha256:`` and the SHA-256 of the text a realm hashes, ``PACKAGE_DIGEST_HEADER`` then a
+    line per file it takes, its path, a tab and the hex SHA-256 of the bytes held, in the order of the paths' UTF-8
+    bytes. ``(None, why)`` for a namespace that is no package a realm would install."""
+    files = _load_meta(namespace).get("files", {})
+    if "manifest.json" not in files:
+        return None, f"{namespace} holds no manifest.json, so no package"
+    try:
+        with open(_file_path(namespace, "manifest.json"), "rb") as f:
+            manifest = json.loads(f.read(PACKAGE_BYTES_MAX + 1))
+    except (OSError, ValueError, RecursionError):
+        return None, f"{namespace}/manifest.json is not JSON"
+    if not isinstance(manifest, dict):
+        return None, f"{namespace}/manifest.json is not a record"
+    try:
+        taken = sorted((p for p in files if _package_takes(p, manifest)), key=lambda p: p.encode("utf-8"))
+    except UnicodeEncodeError:
+        return None, f"{namespace} holds a path that is not text"
+    if len(taken) > PACKAGE_FILES_MAX:
+        return None, (f"{namespace} holds {len(taken)} files a realm would install, more than the {PACKAGE_FILES_MAX} "
+                      "it takes in one install")
+    try:
+        size = sum(os.path.getsize(_file_path(namespace, p)) for p in taken)
+    except OSError:
+        return None, f"{namespace} lists a file it does not hold"
+    if size > PACKAGE_BYTES_MAX:
+        return None, (f"{namespace} holds {size} bytes a realm would install, more than the {PACKAGE_BYTES_MAX} it "
+                      "takes in one install")
+    lines = []
+    for p in taken:
+        h = hashlib.sha256()
+        with open(_file_path(namespace, p), "rb") as f:
+            for block in iter(lambda: f.read(_HASH_BLOCK), b""):
+                h.update(block)
+        lines.append(f"{p}\t{h.hexdigest()}\n")
+    return "sha256:" + hashlib.sha256((PACKAGE_DIGEST_HEADER + "".join(lines)).encode("utf-8")).hexdigest(), None
+
+
+def _approval_digest_error(namespace: str, status: str, named: str, by_controller: bool):
+    """``(digest, error)`` for a decision on ``namespace``: the digest the record keeps (the namespace's, computed now;
+    None for a namespace that is no package), or why the decision is refused. An approval from an approver that is not
+    a controller names the digest the reviewer saw (``named``); a controller may leave it out. A digest that is named
+    must be the namespace's."""
+    computed, why = _package_digest(namespace)
+    if named and not (named.startswith("sha256:") and len(named) == 71
+                      and all(ch in "0123456789abcdef" for ch in named[7:])):
+        return None, "digest must be sha256: and 64 lowercase hex digits"
+    if status != "approved":
+        return computed, None
+    if not named and not by_controller:
+        return None, ("an approval names the package digest the reviewer saw (digest: sha256:...), which the registry "
+                      "checks against the files it holds")
+    if named and computed is None:
+        return None, f"no package digest to check: {why}"
+    if named and named != computed:
+        return None, f"the files changed since the review: reviewed {named}, now {computed}"
+    return computed, None
+
+
+# ---------------------------------------------------------------------------
 # Authenticated update endpoints
 # ---------------------------------------------------------------------------
 
@@ -1246,10 +1334,13 @@ def grant_publish(args: text) -> text:
 
 @update
 def set_namespace_approval(args: text) -> text:
-    """Record a marketplace approval decision bound to current file hashes.
+    """Record a marketplace approval decision bound to current file hashes and to the package digest of the files.
 
-    Args (JSON): {"namespace": str, "status": "approved"|"rejected", "notes": str}
-    Caller must be a controller or a publisher on ``_approvers``.
+    Args (JSON): {"namespace": str, "status": "approved"|"rejected", "notes": str, "digest": "sha256:<hex>"}
+    Caller must be a controller or a publisher on ``_approvers``. An approval from an approver that is not a controller
+    names the package digest the reviewer saw, and is refused unless it is the digest of the files held now; a
+    controller may leave it out (_approval_digest_error). The record keeps the digest computed here, and
+    ``get_namespace_approval`` returns it: a realm installs only a package whose digest it is.
     """
     err = _require_approver()
     if err:
@@ -1274,6 +1365,12 @@ def set_namespace_approval(args: text) -> text:
     if not file_hashes:
         return json.dumps({"error": f"Namespace '{namespace}' has no files"})
 
+    # Computed and stored in this one message: nothing can write the files in between
+    digest, refused = _approval_digest_error(namespace, status, str(params.get("digest") or "").strip(),
+                                             bool(ic.is_controller(ic.caller())))
+    if refused:
+        return json.dumps({"error": refused})
+
     notes = params.get("notes") or ""
     caller_str = ic.caller().to_str()
     now = ic.time()
@@ -1286,6 +1383,7 @@ def set_namespace_approval(args: text) -> text:
         "approved_at": now,
         "file_hashes": file_hashes,
         "file_versions": _current_file_versions(namespace),
+        "digest": digest or "",
     }
     _save_approvals(approvals)
 
@@ -1294,6 +1392,7 @@ def set_namespace_approval(args: text) -> text:
         "namespace": namespace,
         "file_count": len(file_hashes),
         "status": status,
+        "digest": digest or "",
     })
 
 

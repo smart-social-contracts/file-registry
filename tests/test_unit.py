@@ -472,11 +472,17 @@ class TestApprovalEndsWithAWrite(unittest.TestCase):
         _mod._active_uploads.clear()
         _save_acl({self.NS: ["user-principal-1"], _mod.APPROVERS_NAMESPACE: ["approver-principal"]})
         self._store(self.APPROVED)
-        _mock_ic.set_caller("approver-principal")
-        self.assertTrue(json.loads(_mod.set_namespace_approval(json.dumps(
-            {"namespace": self.NS, "status": "approved"})))["ok"])
+        self._approve()
         self.assertTrue(self._approved())
         _mock_ic.set_caller("user-principal-1")
+
+    def _approve(self):
+        """Approved by a controller: a namespace that is no package has no digest for an approver to name."""
+        _mock_ic.set_caller("approver-principal")
+        _mock_ic.set_controller(True)
+        reply = json.loads(_mod.set_namespace_approval(json.dumps({"namespace": self.NS, "status": "approved"})))
+        _mock_ic.set_controller(False)
+        self.assertTrue(reply["ok"], reply)
 
     def tearDown(self):
         _mod.APPROVALS_FILE = self._orig_approvals_file
@@ -535,8 +541,7 @@ class TestApprovalEndsWithAWrite(unittest.TestCase):
         self.assertFalse(self._approved())
         self.assertTrue(self._store(self.APPROVED)["ok"])  # the approved bytes again: still ended
         self.assertFalse(self._approved())
-        _mock_ic.set_caller("approver-principal")
-        _mod.set_namespace_approval(json.dumps({"namespace": self.NS, "status": "approved"}))
+        self._approve()
         self.assertTrue(self._approved())
 
     def test_two_uploads_never_share_their_progress(self):

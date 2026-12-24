@@ -50,7 +50,7 @@ same method with other arguments.
 | update_namespace | refused | refused | refused | refused | refused | refused | refused | refused | allowed | controller only |
 | delete_namespace | refused | refused | refused | refused | refused | refused | refused | refused | allowed | controller only |
 | grant_publish | refused | refused | refused | refused | refused | allowed | refused | refused | allowed | a granter, for a version namespace of a package the grantee publishes |
-| set_namespace_approval | refused | refused | refused | refused | refused | refused | allowed | refused | allowed | an approver; a controller's record names the controller, whom realms do not trust by default |
+| set_namespace_approval | refused | refused | refused | refused | refused | refused | allowed | refused | allowed | an approver, naming the package digest the reviewer saw; a controller may leave the digest out, and its record names the controller, whom realms do not trust by default |
 | revoke_publish | refused | refused | refused | refused | refused | refused | refused | refused | allowed | controller only |
 | store_file_chunk | refused | refused | allowed | refused | allowed | refused | refused | refused | allowed | publisher or controller |
 | store_file_chunk [registry records] | invalid | invalid | invalid | invalid | invalid | invalid | invalid | invalid | invalid | namespace `""`, path `_acl.json` |

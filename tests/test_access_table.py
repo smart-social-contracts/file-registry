@@ -204,7 +204,12 @@ def _populate():
     _ok(_as("publisher", lambda: _store(TARGET, "backend/entry.py", b"print('one')\n")))
     _ok(_as("publisher", lambda: _store(TARGET, "backend/entry.py", b"print('two')\n")))
     _ok(_as("other publisher", lambda: _store(OTHER, "manifest.json", b'{"name": "other"}')))
-    _ok(_as("approver", lambda: main.set_namespace_approval(json.dumps({"namespace": TARGET, "status": "approved"}))))
+    # The approver names the package digest it reviewed: the manifest alone, since the manifest sets no backend
+    reviewed = "sha256:" + hashlib.sha256(
+        ("realms-gos/package-digest 1\n" + f"manifest.json\t{hashlib.sha256(manifest).hexdigest()}\n").encode()
+    ).hexdigest()
+    _ok(_as("approver", lambda: main.set_namespace_approval(json.dumps(
+        {"namespace": TARGET, "status": "approved", "digest": reviewed}))))
 
 
 def _snapshot(root):
