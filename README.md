@@ -79,6 +79,19 @@ A controller makes a canister a granter with `grant_publish {"namespace": "_gran
 | `delete_namespace(args)` | `{namespace}` | Delete namespace + all files |
 | `update_namespace(args)` | `{namespace, description}` | Update namespace metadata |
 
+## Hashes and approvals
+
+Every file record carries a `sha256` and a `sha256_source`. `"registry"` means the registry computed the hash from the
+bytes it stored (`store_file`). `"uploader"` means the registry kept the hash a chunked upload stated in
+`finalize_chunked_file`, without checking it: hashing a large file exceeds one message's instruction limit. Records
+written before the field existed say `"unknown"`. A client that needs a hash it can trust computes it over the bytes
+it reads.
+
+`set_namespace_approval` records a decision for every file of a namespace at its current version and hash.
+`get_namespace_approval` reports `approved` only while each file is still at that version: any write to the namespace
+ends the approval, even one that states the same hash. An approval recorded before versions were kept counts as not
+approved.
+
 ## HTTP serving
 
 Files are served at:

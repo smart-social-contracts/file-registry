@@ -230,10 +230,10 @@ class TestApprovalHelpers(unittest.TestCase):
         self.assertEqual(payload["approved"], False)
         self.assertEqual(payload["status"], "unapproved")
 
-    def test_approved_payload_requires_matching_hashes(self):
+    def test_approved_payload_requires_matching_hashes_and_versions(self):
         _save_meta("extensions", {
             "files": {
-                "entry.py": {"sha256": "abc123", "size": 1},
+                "entry.py": {"sha256": "abc123", "size": 1, "current_version": 2},
             },
         })
         record = {
@@ -241,6 +241,7 @@ class TestApprovalHelpers(unittest.TestCase):
             "approver": "marketplace-principal",
             "approved_at": 123,
             "file_hashes": {"entry.py": "abc123"},
+            "file_versions": {"entry.py": 2},
         }
         payload = _approval_get_payload("extensions", record)
         self.assertTrue(payload["approved"])
@@ -250,7 +251,7 @@ class TestApprovalHelpers(unittest.TestCase):
     def test_stale_approval_not_effective(self):
         _save_meta("extensions", {
             "files": {
-                "entry.py": {"sha256": "changed", "size": 1},
+                "entry.py": {"sha256": "changed", "size": 1, "current_version": 1},
             },
         })
         record = {
@@ -258,11 +259,17 @@ class TestApprovalHelpers(unittest.TestCase):
             "approver": "marketplace-principal",
             "approved_at": 123,
             "file_hashes": {"entry.py": "abc123"},
+            "file_versions": {"entry.py": 1},
         }
         payload = _approval_get_payload("extensions", record)
         self.assertFalse(payload["approved"])
         self.assertFalse(payload["content_matches"])
         self.assertEqual(payload["status"], "approved")
+
+    def test_an_approval_recorded_without_versions_is_not_approved(self):
+        _save_meta("extensions", {"files": {"entry.py": {"sha256": "abc123", "size": 1, "current_version": 1}}})
+        record = {"status": "approved", "approver": "m", "approved_at": 1, "file_hashes": {"entry.py": "abc123"}}
+        self.assertFalse(_approval_get_payload("extensions", record)["approved"])
 
     def test_save_and_load_approvals(self):
         data = {"extensions": {"status": "approved", "file_hashes": {"entry.py": "abc"}}}
@@ -442,6 +449,77 @@ class TestPublisherAcl(unittest.TestCase):
     def test_granted_publisher_can_store(self):
         _save_acl({"ext/voting/1.0.0": ["user-principal-1"]})
         self.assertTrue(self._store("ext/voting/1.0.0")["ok"])
+
+
+# ---------------------------------------------------------------------------
+# Test: an approval ends with any write; replies say who computed a hash
+# ---------------------------------------------------------------------------
+
+class TestApprovalEndsWithAWrite(unittest.TestCase):
+
+    NS = "extensions"
+    APPROVED = b"print('approved')\n"
+
+    def setUp(self):
+        TestPublisherAcl.setUp(self)
+        self._orig_approvals_file = _mod.APPROVALS_FILE
+        _mod.APPROVALS_FILE = os.path.join(self.tmpdir, "_approvals.json")
+        _mod._active_uploads.clear()
+        _save_acl({self.NS: ["user-principal-1"], _mod.APPROVERS_NAMESPACE: ["approver-principal"]})
+        self._store(self.APPROVED)
+        _mock_ic.set_caller("approver-principal")
+        self.assertTrue(json.loads(_mod.set_namespace_approval(json.dumps(
+            {"namespace": self.NS, "status": "approved"})))["ok"])
+        self.assertTrue(self._approved())
+        _mock_ic.set_caller("user-principal-1")
+
+    def tearDown(self):
+        _mod.APPROVALS_FILE = self._orig_approvals_file
+        _mod._active_uploads.clear()
+        TestPublisherAcl.tearDown(self)
+
+    def _store(self, content):
+        return json.loads(store_file(json.dumps({
+            "namespace": self.NS, "path": "entry.py", "content_b64": base64.b64encode(content).decode(),
+        })))
+
+    def _approved(self):
+        return json.loads(_mod.get_namespace_approval(json.dumps({"namespace": self.NS})))["approved"]
+
+    def _chunked(self, content, stated_sha256):
+        _mod.store_file_chunk(json.dumps({
+            "namespace": self.NS, "path": "entry.py", "chunk_index": 0, "total_chunks": 1,
+            "data_b64": base64.b64encode(content).decode(),
+        }))
+        return json.loads(_mod.finalize_chunked_file(json.dumps({
+            "namespace": self.NS, "path": "entry.py", "sha256": stated_sha256,
+        })))
+
+    def test_a_chunked_upload_stating_the_approved_hash_ends_the_approval(self):
+        reply = self._chunked(b"print('replaced')\n", hashlib.sha256(self.APPROVED).hexdigest())
+        self.assertTrue(reply["ok"])
+        self.assertFalse(self._approved())
+
+    def test_a_write_of_the_same_bytes_ends_the_approval(self):
+        self.assertTrue(self._store(self.APPROVED)["ok"])
+        self.assertFalse(self._approved())
+
+    def test_replies_say_who_computed_the_hash(self):
+        self.assertEqual(self._store(b"one")["sha256_source"], "registry")
+        self.assertEqual(self._chunked(b"two", "stated")["sha256_source"], "uploader")
+        listed = json.loads(_mod.list_files(json.dumps({"namespace": self.NS})))
+        self.assertEqual([(f["sha256"], f["sha256_source"]) for f in listed], [("stated", "uploader")])
+        size = json.loads(_mod.get_file_size(json.dumps({"namespace": self.NS, "path": "entry.py"})))
+        self.assertEqual(size["sha256_source"], "uploader")
+        versions = json.loads(_mod.list_file_versions(json.dumps({"namespace": self.NS, "path": "entry.py"})))
+        self.assertEqual([v["sha256_source"] for v in versions], ["registry", "registry", "uploader"])
+
+    def test_a_record_written_before_the_source_was_kept_says_unknown(self):
+        meta = _load_meta(self.NS)
+        del meta["files"]["entry.py"]["sha256_source"]
+        _save_meta(self.NS, meta)
+        listed = json.loads(_mod.list_files(json.dumps({"namespace": self.NS})))
+        self.assertEqual(listed[0]["sha256_source"], "unknown")
 
 
 # ---------------------------------------------------------------------------

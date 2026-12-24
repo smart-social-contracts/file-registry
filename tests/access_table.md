@@ -62,12 +62,6 @@ same method with other arguments.
 
 ## Open questions
 
-- **Q2.** Not a cell: `finalize_chunked_file` stores the sha256 the uploader states, and an approval stays valid while the
-  stored hashes are the approved ones. A publisher of an approved namespace can replace a file through a chunked upload
-  that states the old hash, and the approval still holds. I would expect an approval to end when the content changes.
-  Today a chunked upload works only into a namespace without `/` (its staging file sits under `_chunks/<namespace>…`,
-  whose folders nothing creates), so package namespaces such as `ext/<id>/<version>` are not reached yet; they would be
-  once that is fixed.
 - **Q3.** `set_namespace_approval` is not in the README. Its docstring allows a controller as well as an approver. A
   controller's approval names the controller as approver, which realms do not trust by default.
 
@@ -76,3 +70,5 @@ same method with other arguments.
 - **Q1** (24 Dec): no caller may write a file outside one namespace's own folder. A namespace has plain segments and does
   not start with `_`; a path has plain segments and is not `_meta.json` or under `__versions/`; a write may not land in
   another namespace's folder, and a new namespace may not contain one that holds files.
+- **Q2** (24 Dec): an approval ends with any write to the namespace, whatever hash the write states. It is bound to each
+  file's version as well as its hash; one recorded without versions counts as not approved.

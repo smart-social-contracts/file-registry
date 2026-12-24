@@ -185,8 +185,25 @@ def _current_file_hashes(namespace: str) -> dict:
     }
 
 
-def _content_matches(namespace: str, snapshot: dict) -> bool:
-    return _current_file_hashes(namespace) == snapshot
+def _current_file_versions(namespace: str) -> dict:
+    meta = _load_meta(namespace)
+    return {
+        path: info.get("current_version", 1)
+        for path, info in meta.get("files", {}).items()
+    }
+
+
+def _content_matches(namespace: str, record: dict) -> bool:
+    """Whether the namespace still holds exactly the files an approval ``record`` was given for.
+
+    Each file must be at the version it had then, as well as have its hash: any write makes a new version, so it
+    ends the approval, whatever hash it states. A record without versions predates them and matches nothing.
+    """
+    versions = record.get("file_versions")
+    if not versions:
+        return False
+    return (_current_file_hashes(namespace) == (record.get("file_hashes") or {})
+            and _current_file_versions(namespace) == versions)
 
 
 def _approval_get_payload(namespace: str, record: dict | None) -> dict:
@@ -195,7 +212,7 @@ def _approval_get_payload(namespace: str, record: dict | None) -> dict:
 
     status = record.get("status", "unapproved")
     snapshot = record.get("file_hashes") or {}
-    matches = _content_matches(namespace, snapshot)
+    matches = _content_matches(namespace, record)
     return {
         "namespace": namespace,
         "approved": status == "approved" and matches,
@@ -276,6 +293,16 @@ def _delete_all_versions(namespace: str, path: str):
         os.rmdir(vdir)
     except OSError:
         pass
+
+
+# Who computed a file's sha256: the registry, from the bytes it stored, or the uploader of a chunked file, whose
+# stated hash the registry keeps without checking it. Records written before this was kept say "unknown".
+SHA256_BY_REGISTRY = "registry"
+SHA256_BY_UPLOADER = "uploader"
+
+
+def _sha256_source(info: dict) -> str:
+    return info.get("sha256_source") or "unknown"
 
 
 def _guess_content_type(path: str) -> str:
@@ -443,6 +470,7 @@ def list_files(args: text) -> text:
             "size": info.get("size", 0),
             "content_type": info.get("content_type", "application/octet-stream"),
             "sha256": info.get("sha256", ""),
+            "sha256_source": _sha256_source(info),
             "updated": info.get("updated", 0),
             "current_version": info.get("current_version", 1),
         }
@@ -457,7 +485,7 @@ def get_file(args: text) -> text:
     """Return file content as base64 + metadata.
 
     Args (JSON): {"namespace": str, "path": str}
-    Returns JSON: {"content_b64": str, "content_type": str, "size": int, "sha256": str}
+    Returns JSON: {"content_b64": str, "content_type": str, "size": int, "sha256": str, "sha256_source": str}
     """
     params = json.loads(args)
     namespace = params["namespace"]
@@ -476,6 +504,7 @@ def get_file(args: text) -> text:
         "content_type": file_info.get("content_type") or _guess_content_type(path),
         "size": len(content),
         "sha256": file_info.get("sha256") or hashlib.sha256(content).hexdigest(),
+        "sha256_source": _sha256_source(file_info) if file_info.get("sha256") else SHA256_BY_REGISTRY,
     })
 
 
@@ -496,7 +525,7 @@ def get_file_size(args: text) -> text:
     """Return the byte size of a stored file.
 
     Args (JSON): {"namespace": str, "path": str}
-    Returns JSON: {"size": int, "content_type": str, "sha256": str} | {"error": str}
+    Returns JSON: {"size": int, "content_type": str, "sha256": str, "sha256_source": str} | {"error": str}
     """
     params = json.loads(args)
     namespace = params["namespace"]
@@ -514,6 +543,7 @@ def get_file_size(args: text) -> text:
         "size": size,
         "content_type": file_info.get("content_type") or _guess_content_type(path),
         "sha256": file_info.get("sha256", ""),
+        "sha256_source": _sha256_source(file_info),
     })
 
 
@@ -812,7 +842,8 @@ def list_file_versions(args: text) -> text:
     """Return version history for a specific file.
 
     Args (JSON): {"namespace": str, "path": str}
-    Returns JSON: [{"version": int, "size": int, "sha256": str, "content_type": str, "updated": int, "is_current": bool}]
+    Returns JSON: [{"version": int, "size": int, "sha256": str, "sha256_source": str, "content_type": str,
+                    "updated": int, "is_current": bool}]
     """
     params = json.loads(args)
     namespace = params["namespace"]
@@ -829,6 +860,7 @@ def list_file_versions(args: text) -> text:
             "version": h["version"],
             "size": h.get("size", 0),
             "sha256": h.get("sha256", ""),
+            "sha256_source": _sha256_source(h),
             "content_type": h.get("content_type", ""),
             "updated": h.get("updated", 0),
             "is_current": False,
@@ -839,6 +871,7 @@ def list_file_versions(args: text) -> text:
         "version": file_info.get("current_version", 1),
         "size": file_info.get("size", 0),
         "sha256": file_info.get("sha256", ""),
+        "sha256_source": _sha256_source(file_info),
         "content_type": file_info.get("content_type", ""),
         "updated": file_info.get("updated", 0),
         "is_current": True,
@@ -851,7 +884,8 @@ def get_file_at_version(args: text) -> text:
     """Return file content at a specific version.
 
     Args (JSON): {"namespace": str, "path": str, "version": int}
-    Returns JSON: {"content_b64": str, "content_type": str, "size": int, "sha256": str, "version": int}
+    Returns JSON: {"content_b64": str, "content_type": str, "size": int, "sha256": str, "sha256_source": str,
+                   "version": int}
     """
     params = json.loads(args)
     namespace = params["namespace"]
@@ -887,6 +921,7 @@ def get_file_at_version(args: text) -> text:
         "content_type": ct,
         "size": len(content),
         "sha256": hashlib.sha256(content).hexdigest(),
+        "sha256_source": SHA256_BY_REGISTRY,
         "version": version,
     })
 
@@ -976,6 +1011,7 @@ def store_file(args: text) -> text:
             "version": prev_version,
             "size": old_info.get("size", 0),
             "sha256": old_info.get("sha256", ""),
+            "sha256_source": _sha256_source(old_info),
             "content_type": old_info.get("content_type", ""),
             "updated": old_info.get("updated", 0),
         })
@@ -984,6 +1020,7 @@ def store_file(args: text) -> text:
         "size": len(content),
         "content_type": content_type,
         "sha256": sha256,
+        "sha256_source": SHA256_BY_REGISTRY,
         "updated": now,
         "current_version": new_version,
         "history": history,
@@ -997,6 +1034,7 @@ def store_file(args: text) -> text:
         "path": path,
         "size": len(content),
         "sha256": sha256,
+        "sha256_source": SHA256_BY_REGISTRY,
         "version": new_version,
     })
 
@@ -1195,6 +1233,7 @@ def set_namespace_approval(args: text) -> text:
         "approver": caller_str,
         "approved_at": now,
         "file_hashes": file_hashes,
+        "file_versions": _current_file_versions(namespace),
     }
     _save_approvals(approvals)
 
@@ -1273,12 +1312,14 @@ def _move_file(src: str, dst: str) -> None:
 # finalize message. The heap is cleared only on upgrade; if that happens
 # mid-upload, the client re-uploads from chunk 0 (which resets the state below).
 #
-# NOTE: the registry does NOT compute a SHA-256 over the content. Hashing even
-# ~1 MB per message exceeds the IC's single-message instruction limit under
-# WASI CPython, and it is unnecessary: integrity is enforced end-to-end by the
-# consumer (Casals installs the WASM and the IC's install-time `module_hash`
-# must match the authorized hash, else the install is rolled back). The hash
-# stored here is whatever the uploader supplies, for reference/metadata only.
+# NOTE: for a chunked upload the registry does NOT compute a SHA-256 over the
+# content: hashing ~1 MB in one message exceeds the IC's single-message
+# instruction limit under WASI CPython. The sha256 it keeps is the one the
+# uploader states, unchecked, and replies mark it with sha256_source "uploader".
+# A consumer that needs a hash it can trust computes it over the bytes it read
+# (Casals checks the installed WASM's `module_hash`; a realm hashes the code it
+# fetched). An approval does not rest on that hash alone: it holds only while
+# every file is at the version it was approved at, so any write ends it.
 _active_uploads = {}
 
 
@@ -1372,7 +1413,8 @@ def finalize_chunked_file(args: text) -> text:
 
     The file was assembled incrementally by store_file_chunk, so this is a cheap
     metadata operation (no full-file copy or hashing). The optional `sha256` is
-    stored as supplied by the uploader (see the module note on integrity).
+    stored as supplied by the uploader, marked sha256_source "uploader" (see the
+    note above store_file_chunk).
 
     Args (JSON): {"namespace": str, "path": str, "sha256": str (optional)}
     """
@@ -1428,6 +1470,7 @@ def finalize_chunked_file(args: text) -> text:
             "version": prev_version,
             "size": old_info.get("size", 0),
             "sha256": old_info.get("sha256", ""),
+            "sha256_source": _sha256_source(old_info),
             "content_type": old_info.get("content_type", ""),
             "updated": old_info.get("updated", 0),
         })
@@ -1436,6 +1479,7 @@ def finalize_chunked_file(args: text) -> text:
         "size": total_size,
         "content_type": content_type,
         "sha256": sha256,
+        "sha256_source": SHA256_BY_UPLOADER,
         "updated": now,
         "current_version": new_version,
         "history": history,
@@ -1449,6 +1493,7 @@ def finalize_chunked_file(args: text) -> text:
         "path": path,
         "size": total_size,
         "sha256": sha256,
+        "sha256_source": SHA256_BY_UPLOADER,
         "version": new_version,
     })
 
