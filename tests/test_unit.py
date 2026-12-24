@@ -108,17 +108,13 @@ _load_meta = _mod._load_meta
 _save_meta = _mod._save_meta
 _load_acl = _mod._load_acl
 _save_acl = _mod._save_acl
-_load_config = _mod._load_config
-_save_config = _mod._save_config
 _require_publisher = _mod._require_publisher
-get_config = _mod.get_config
-set_config = _mod.set_config
+store_file = _mod.store_file
 ANONYMOUS_PRINCIPAL = _mod.ANONYMOUS_PRINCIPAL
 REGISTRY_DIR = _mod.REGISTRY_DIR
 CHUNKS_DIR = _mod.CHUNKS_DIR
 NAMESPACES_FILE = _mod.NAMESPACES_FILE
 ACL_FILE = _mod.ACL_FILE
-CONFIG_FILE = _mod.CONFIG_FILE
 
 
 # ---------------------------------------------------------------------------
@@ -369,45 +365,16 @@ class TestAclIO(unittest.TestCase):
         self.assertEqual(result, acl)
 
 
-class TestConfigIO(unittest.TestCase):
-
-    def setUp(self):
-        self.tmpdir = tempfile.mkdtemp()
-        self._orig_config_file = _mod.CONFIG_FILE
-        self._orig_reg_dir = _mod.REGISTRY_DIR
-        self._orig_chunks_dir = _mod.CHUNKS_DIR
-        _mod.CONFIG_FILE = os.path.join(self.tmpdir, "_config.json")
-        _mod.REGISTRY_DIR = self.tmpdir
-        _mod.CHUNKS_DIR = os.path.join(self.tmpdir, "_chunks")
-
-    def tearDown(self):
-        _mod.CONFIG_FILE = self._orig_config_file
-        _mod.REGISTRY_DIR = self._orig_reg_dir
-        _mod.CHUNKS_DIR = self._orig_chunks_dir
-
-    def test_load_missing_config_returns_defaults(self):
-        result = _load_config()
-        self.assertEqual(result, {"auto_grant_publishers": False})
-
-    def test_save_and_load_config(self):
-        data = {"auto_grant_publishers": True}
-        _save_config(data)
-        result = _load_config()
-        self.assertEqual(result, data)
-
-
 class TestPublisherAcl(unittest.TestCase):
 
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp()
         self._orig_ns_file = _mod.NAMESPACES_FILE
         self._orig_acl_file = _mod.ACL_FILE
-        self._orig_config_file = _mod.CONFIG_FILE
         self._orig_reg_dir = _mod.REGISTRY_DIR
         self._orig_chunks_dir = _mod.CHUNKS_DIR
         _mod.NAMESPACES_FILE = os.path.join(self.tmpdir, "_namespaces.json")
         _mod.ACL_FILE = os.path.join(self.tmpdir, "_acl.json")
-        _mod.CONFIG_FILE = os.path.join(self.tmpdir, "_config.json")
         _mod.REGISTRY_DIR = self.tmpdir
         _mod.CHUNKS_DIR = os.path.join(self.tmpdir, "_chunks")
         _mock_ic.set_controller(False)
@@ -416,7 +383,6 @@ class TestPublisherAcl(unittest.TestCase):
     def tearDown(self):
         _mod.NAMESPACES_FILE = self._orig_ns_file
         _mod.ACL_FILE = self._orig_acl_file
-        _mod.CONFIG_FILE = self._orig_config_file
         _mod.REGISTRY_DIR = self._orig_reg_dir
         _mod.CHUNKS_DIR = self._orig_chunks_dir
         _mock_ic.set_controller(False)
@@ -431,12 +397,11 @@ class TestPublisherAcl(unittest.TestCase):
         _mock_ic.set_controller(True)
         self.assertIsNone(_require_publisher("any_ns"))
 
-    def test_anonymous_denied_even_with_auto_grant(self):
-        _save_config({"auto_grant_publishers": True})
+    def test_anonymous_denied(self):
         _mock_ic.set_caller(ANONYMOUS_PRINCIPAL)
         self._denied("brand_new_ns")
 
-    def test_auto_grant_off_unknown_principal_denied_on_empty_acl_namespace(self):
+    def test_unknown_principal_denied_on_existing_namespace(self):
         _save_namespaces({
             "existing_ns": {
                 "namespace": "existing_ns",
@@ -448,7 +413,7 @@ class TestPublisherAcl(unittest.TestCase):
         self._denied("existing_ns")
         self.assertEqual(_load_acl(), {})
 
-    def test_auto_grant_off_explicitly_granted_principal_allowed(self):
+    def test_explicitly_granted_principal_allowed(self):
         _save_acl({"existing_ns": ["user-principal-1"]})
         self.assertIsNone(_require_publisher("existing_ns"))
 
@@ -456,38 +421,27 @@ class TestPublisherAcl(unittest.TestCase):
         _save_acl({"*": ["user-principal-1"]})
         self.assertIsNone(_require_publisher("ext/x/1.0.0"))
         self.assertIsNone(_require_publisher("codex/y/main"))
-        self.assertEqual(_load_acl(), {"*": ["user-principal-1"]})  # nothing auto-granted
+        self.assertEqual(_load_acl(), {"*": ["user-principal-1"]})
 
     def test_wildcard_grant_is_per_principal(self):
         _save_acl({"*": ["someone-else"]})
         self._denied("ext/x/1.0.0")
 
-    def test_auto_grant_on_unknown_principal_granted_on_new_namespace(self):
-        _save_config({"auto_grant_publishers": True})
-        self.assertIsNone(_require_publisher("brand_new_ns"))
-        self.assertEqual(_load_acl(), {"brand_new_ns": ["user-principal-1"]})
+    def _store(self, namespace: str) -> dict:
+        return json.loads(store_file(json.dumps({
+            "namespace": namespace,
+            "path": "manifest.json",
+            "content_b64": base64.b64encode(b"{}").decode(),
+        })))
 
-    def test_auto_grant_on_denied_on_existing_namespace_with_empty_acl(self):
-        _save_config({"auto_grant_publishers": True})
-        _save_namespaces({
-            "existing_ns": {
-                "namespace": "existing_ns",
-                "created": 0,
-                "owner": "controller",
-                "description": "",
-            }
-        })
-        self._denied("existing_ns")
+    def test_first_upload_does_not_make_the_caller_a_publisher(self):
+        self.assertIn("Unauthorized", self._store("ext/voting/99.0.0")["error"])
         self.assertEqual(_load_acl(), {})
+        self.assertEqual(_load_namespaces(), {})
 
-    def test_set_config_rejects_non_controller(self):
-        result = json.loads(set_config(json.dumps({"auto_grant_publishers": True})))
-        self.assertIn("error", result)
-        self.assertIn("controller", result["error"])
-
-    def test_get_config_returns_defaults_before_write(self):
-        result = json.loads(get_config())
-        self.assertEqual(result, {"auto_grant_publishers": False})
+    def test_granted_publisher_can_store(self):
+        _save_acl({"ext/voting/1.0.0": ["user-principal-1"]})
+        self.assertTrue(self._store("ext/voting/1.0.0")["ok"])
 
 
 # ---------------------------------------------------------------------------
