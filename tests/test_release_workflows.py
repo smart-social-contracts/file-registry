@@ -97,6 +97,13 @@ def test_every_backend_build_takes_the_pinned_template_and_one_hash_seed():
     assert builds == ["          make build"]
 
 
+def test_the_release_checks_that_the_build_emits_the_committed_did():
+    runs = [s.get("run") or "" for s in workflow("release.yml")["jobs"]["build"]["steps"]]
+    built = next(i for i, r in enumerate(runs) if "make build" in r)
+    assert runs[built].index("rm ic_file_registry.did") < runs[built].index("make build")
+    assert runs[built + 1] == "git diff --exit-code -- ic_file_registry.did"
+
+
 @pytest.fixture
 def cache(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))

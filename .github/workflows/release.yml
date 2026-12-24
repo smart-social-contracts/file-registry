@@ -43,7 +43,12 @@ jobs:
       - name: Build backend and frontend
         run: |
           [ -f "$BASILISK_TEMPLATE_WASM" ] || { echo "::error::no pinned template: basilisk would fetch its own"; exit 1; }
+          rm ic_file_registry.did  # the build writes it again; one written elsewhere then shows as a deletion
           make build
+
+      # The registry's callers take the committed .did: it must be what the build emits.
+      - name: The build emits the committed .did
+        run: git diff --exit-code -- ic_file_registry.did
 
       # The bundle tool of one Casals release, checked by its commit: the tag alone could be moved.
       - name: Pack release assets
