@@ -75,7 +75,7 @@ A controller makes a canister a granter with `grant_publish {"namespace": "_gran
 ### Approver or controller
 | Method | Args | Description |
 |---|---|---|
-| `set_namespace_approval(args)` | `{namespace, status: "approved"\|"rejected", notes?}` | Record a decision on every file of the namespace at its current version and hash (see [Hashes and approvals](#hashes-and-approvals)). The approver is a principal on the `_approvers` ACL (the marketplace). A controller may record one too; the record names the caller as approver, and realms trust only the approvers they list. |
+| `set_namespace_approval(args)` | `{namespace, status: "approved"\|"rejected", notes?, digest?}` | Record a decision on every file of the namespace at its current version and hash, and on the package digest of its files (see [Hashes and approvals](#hashes-and-approvals)). The approver is a principal on the `_approvers` ACL (the marketplace), and an approval from it names the `digest` the reviewer saw. A controller may record one too, with or without the digest; the record names the caller as approver, and realms trust only the approvers they list. |
 
 ### Controller-only
 | Method | Args | Description |
@@ -98,6 +98,26 @@ or delete of a file in the namespace, and `delete_namespace`, marks the record `
 or one that states the approved hash; only a new `set_namespace_approval` brings it back. `get_namespace_approval`
 reports `approved` only for a record that is not ended and whose files are still at their versions and hashes. An
 approval recorded before versions were kept counts as not approved.
+
+An approval also names the **package digest** of the files a realm installs from the namespace (realms-gos
+`docs/architecture/trust-and-registry.md`, "The package digest"): of an extension its `manifest.json`,
+`backend/entry.py` when the manifest sets `backend`, and every `frontend/**` file; of a codex (`"kind": "codex"`) its
+`manifest.json` and `backend/hooks.py`. The registry computes it over the bytes it holds, never from a stated hash, in
+the same message that stores the record, and `get_namespace_approval` returns it as `digest`; a realm installs only a
+package whose digest that is.
+
+- An approver that is not a controller must name the `digest` the reviewer saw. The registry refuses one that is not
+  the digest of the files it holds: "the files changed since the review: reviewed sha256:…, now sha256:…".
+- A controller may leave it out (our release and local tools publish and approve their own files in one call); a digest
+  it names is checked the same way. The record keeps the computed digest either way.
+- A namespace that holds no `manifest.json`, more than 100 files a realm would install or more than 8,000,000 of their
+  bytes (a realm's limits for one install) has no digest: an approver's approval of it is refused, a controller's keeps
+  `digest: ""`.
+- An approval recorded before the digest was kept answers `digest: ""`, and realms no longer install from it: the
+  namespace needs a new review.
+
+`tests/fixtures/package-digest-vectors.json` is the same file as in realms-gos, with the digests of four packages that
+both repositories' tests compute.
 
 ## HTTP serving
 

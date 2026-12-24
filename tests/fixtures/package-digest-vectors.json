@@ -1,0 +1,149 @@
+{
+ "format": "realms-gos/package-digest-vectors 1",
+ "about": "The package digest (docs/architecture/trust-and-registry.md, \"The package digest\") of four packages. A file is given as text, or as a pattern repeated to a length in bytes. 'taken' lists the files a realm's install takes, in the order of their paths' UTF-8 bytes, 'sha256' their hashes, 'digest' the package's. The same file is in realms-gos and in file-registry, each with a test that computes it.",
+ "packages": [
+  {
+   "name": "an extension with a backend",
+   "namespace": "ext/hello/1.0.0",
+   "files": {
+    "manifest.json": {
+     "text": "{\"id\": \"hello\", \"version\": \"1.0.0\", \"name\": \"Hello\", \"operations\": [\"proposal_list\"], \"profiles\": [\"member\"], \"backend\": true}"
+    },
+    "backend/entry.py": {
+     "text": "def hello():\n    return 'hi'\n"
+    },
+    "backend/helpers.py": {
+     "text": "# not taken: a realm takes backend/entry.py alone\n"
+    },
+    "frontend/dist/index.js": {
+     "text": "export default function mount() {}\n"
+    },
+    "frontend/dist/Zeta.js": {
+     "text": "// upper case sorts before lower case\n"
+    },
+    "frontend/dist/été.js": {
+     "text": "// a path beyond ASCII sorts by its UTF-8 bytes\n"
+    },
+    "frontend/dist/😀.js": {
+     "text": "// four UTF-8 bytes, two UTF-16 code units\n"
+    },
+    "frontend/dist/～.js": {
+     "text": "// U+FF5E sorts after the emoji by UTF-16 units, before it by UTF-8\n"
+    },
+    "frontend/i18n/locales/en.json": {
+     "text": "{\"hello\": \"Hello\"}"
+    },
+    "screenshots/one.png": {
+     "text": "not taken"
+    },
+    "README.md": {
+     "text": "not taken"
+    }
+   },
+   "taken": [
+    "backend/entry.py",
+    "frontend/dist/Zeta.js",
+    "frontend/dist/index.js",
+    "frontend/dist/été.js",
+    "frontend/dist/～.js",
+    "frontend/dist/😀.js",
+    "frontend/i18n/locales/en.json",
+    "manifest.json"
+   ],
+   "sha256": {
+    "backend/entry.py": "49b6a5a036b16656be0b47bcc2d1dde778342ac03f6a5009e177b5e301151fe4",
+    "frontend/dist/Zeta.js": "746dc5f694d7a31ded76e254eedc4490b39feb347f53818592a54da4f8759f73",
+    "frontend/dist/index.js": "f8412d4860b080ecb681a4f750e80c5212ff246e5847a2eb3b1519ad6790fae5",
+    "frontend/dist/été.js": "c05435ac8f4793f456c44232f36a4d3d1224fb2d1591c7702f182f1c037fd28b",
+    "frontend/dist/～.js": "0705ea3ed96057b01d295e0be88ac4703b7f704321e021f55a08805549881be6",
+    "frontend/dist/😀.js": "a48aa1c908a9003f777169b43d17f24f0775e3dc229983b6af016c8d81a304ea",
+    "frontend/i18n/locales/en.json": "31588770d5d018b188b6507e1ce89212443a95e80bec4a9307bfed5a06e168b5",
+    "manifest.json": "55c0c8a463c52ee1b109587aefc06de15ced3c8a93e7cfb20059e36fdc64f9da"
+   },
+   "digest": "sha256:c953e7c2521d15d26cfcfc2ee820c691fef514693cf6d235e835142cfe81fe07"
+  },
+  {
+   "name": "an extension without a backend",
+   "namespace": "ext/notes/0.2.0",
+   "files": {
+    "manifest.json": {
+     "text": "{\"id\": \"notes\", \"version\": \"0.2.0\", \"name\": \"Notes\", \"operations\": [], \"profiles\": [\"member\"]}"
+    },
+    "backend/entry.py": {
+     "text": "# not taken: the manifest sets no backend\n"
+    },
+    "frontend/dist/index.html": {
+     "text": "<!doctype html><title>Notes</title>\n"
+    },
+    "frontend/dist/index.js": {
+     "text": "export default function mount() {}\n"
+    }
+   },
+   "taken": [
+    "frontend/dist/index.html",
+    "frontend/dist/index.js",
+    "manifest.json"
+   ],
+   "sha256": {
+    "frontend/dist/index.html": "11464d3ce821686f7020376e59ea5db4d40b24572827c93b2bf33b2011059e5d",
+    "frontend/dist/index.js": "f8412d4860b080ecb681a4f750e80c5212ff246e5847a2eb3b1519ad6790fae5",
+    "manifest.json": "5a44a5d500577062344e014c3a632bb01e63e4aace96fae98ca4f05826b23edc"
+   },
+   "digest": "sha256:0b8a53c273c8dc199625dde1811b473502eaa26df592379f6f08bd45267c3143"
+  },
+  {
+   "name": "a codex",
+   "namespace": "ext/plain/1.0.0",
+   "files": {
+    "manifest.json": {
+     "text": "{\"id\": \"plain\", \"version\": \"1.0.0\", \"kind\": \"codex\", \"codex_api_version\": 2, \"capabilities\": [], \"hooks\": [\"init\"]}"
+    },
+    "backend/hooks.py": {
+     "text": "from ggg_sdk import hook, realm\n\n\n@hook\ndef init(args):\n    return {\"stage\": realm.stage}\n"
+    },
+    "backend/entry.py": {
+     "text": "# not taken: a codex's install takes backend/hooks.py alone\n"
+    },
+    "frontend/dist/index.js": {
+     "text": "// not taken either\n"
+    }
+   },
+   "taken": [
+    "backend/hooks.py",
+    "manifest.json"
+   ],
+   "sha256": {
+    "backend/hooks.py": "5b2bf9d069d51ea26774671643a4eab37ea02362972c3950cd8675bfd4864fed",
+    "manifest.json": "27bc500cf362a9ea1670be984914cd797723d427d2f5592b19eda0dab7bafeec"
+   },
+   "digest": "sha256:2dc2d2889403cfc4c166140e5ba6c3420533445ffbef8dc9f11d247142993fa3"
+  },
+  {
+   "name": "a package with a file larger than a chunk",
+   "namespace": "ext/maps/2.1.0",
+   "files": {
+    "manifest.json": {
+     "text": "{\"id\": \"maps\", \"version\": \"2.1.0\", \"name\": \"Maps\", \"operations\": [], \"profiles\": [\"member\"]}"
+    },
+    "frontend/dist/index.js": {
+     "text": "import './maplibre.js';\n"
+    },
+    "frontend/dist/maplibre.js": {
+     "pattern": "/* a large bundle, read in chunks */ var a = 1;\n",
+     "length": 300000
+    }
+   },
+   "taken": [
+    "frontend/dist/index.js",
+    "frontend/dist/maplibre.js",
+    "manifest.json"
+   ],
+   "sha256": {
+    "frontend/dist/index.js": "3d108c4f84e681969649150a7b4240d910156d5cb0863efc0cdcac991f08be5e",
+    "frontend/dist/maplibre.js": "868ac0eee7caf6a13af3af971c0854ce0d3f4cc16f15057a5cecf7a5c761dfcb",
+    "manifest.json": "210c8b18ef111fa0cfca962e226e07abbbbe99a71e7ddade42da2661525121c7"
+   },
+   "digest": "sha256:96e65c8ccc599d04db4c0f7a04df56d92dfb4498f713fb24b056b08cfc158750"
+  }
+ ]
+}
