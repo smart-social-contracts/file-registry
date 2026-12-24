@@ -917,6 +917,64 @@ class TestPackageCatalog(unittest.TestCase):
         self.assertIn("Invalid JSON", res["error"])
 
 
+class TestReadTargets(unittest.TestCase):
+    """A read names a file as a write does: the registry's own records and '..' segments are never read as files."""
+
+    def setUp(self):
+        TestWriteTargets.setUp(self)
+        self._store = lambda namespace, path, content=b"x": TestWriteTargets._store(self, namespace, path, content)
+        self.assertTrue(self._store("ext/a/1.0.0", "manifest.json", b'{"name": "a"}')["ok"])
+        self.assertTrue(self._store("ext/a/1.0.0", "frontend/_app/start.js", b"js")["ok"])
+        self.assertTrue(self._store("ext/a/1.0.0", "docs/_meta.json", b"theirs")["ok"])
+        _save_acl({"ext/a/1.0.0": ["someone"]})
+        os.makedirs(_mod.CHUNKS_DIR, exist_ok=True)
+        with open(os.path.join(_mod.CHUNKS_DIR, "upload_0000"), "wb") as f:
+            f.write(b"unfinished")
+        _mock_ic.set_controller(False)
+
+    def tearDown(self):
+        TestWriteTargets.tearDown(self)
+
+    def _read(self, method, namespace, path):
+        args = {"namespace": namespace, "path": path}
+        return json.loads(getattr(_mod, method)(json.dumps(args)))
+
+    def _http(self, location):
+        return _mod._handle_http({"method": "GET", "url": location})
+
+    def test_the_registrys_records_and_dot_dot_are_not_read_as_files(self):
+        for namespace, path in (("_chunks", "upload_0000"), ("ext/a/1.0.0", "../../../_acl.json"),
+                                ("ext/../_chunks", "upload_0000"), ("ext/a/1.0.0", "_meta.json"),
+                                ("ext/a/1.0.0", "__versions/manifest.json/v1"), ("", "_acl.json")):
+            for method in ("get_file", "get_file_size", "get_file_chunk"):
+                reply = self._read(method, namespace, path)
+                self.assertIn("error", reply, (method, namespace, path))
+                self.assertNotIn("content_b64", reply)
+        self.assertIn("error", json.loads(_mod.list_files(json.dumps({"namespace": "_chunks"}))))
+
+    def test_a_namespaces_own_files_are_read_as_before(self):
+        self.assertEqual(base64.b64decode(self._read("get_file", "ext/a/1.0.0", "manifest.json")["content_b64"]),
+                         b'{"name": "a"}')
+        self.assertEqual(self._read("get_file_size", "ext/a/1.0.0", "frontend/_app/start.js")["size"], 2)
+        self.assertEqual(base64.b64decode(self._read("get_file_chunk", "ext/a/1.0.0", "docs/_meta.json")[
+            "content_b64"]), b"theirs")
+
+    def test_http_serves_a_file_of_its_namespace_and_nothing_of_the_registrys(self):
+        for location in ("/_acl.json", "/_chunks/upload_0000", "/ext/a/1.0.0/../../../_acl.json",
+                         "/ext/a/1.0.0/_meta.json", "/ext/a/1.0.0/__versions/manifest.json/v1", "/nowhere/x"):
+            reply = self._http(location)
+            self.assertEqual(reply["status_code"], 404, location)
+            self.assertNotIn(b"unfinished", reply["body"])
+            self.assertNotIn(b"someone", reply["body"])
+        reply = self._http("/ext/a/1.0.0/manifest.json")
+        self.assertEqual((reply["status_code"], reply["body"]), (200, b'{"name": "a"}'))
+        self.assertEqual(self._http("/ext/a/1.0.0/frontend/_app/start.js")["body"], b"js")
+        self.assertEqual(self._http("/ext/a/1.0.0/docs/_meta.json")["body"], b"theirs")
+        listed = json.loads(self._http("/ext/a/1.0.0/")["body"])
+        self.assertEqual(sorted(f["path"] for f in listed), ["docs/_meta.json", "frontend/_app/start.js",
+                                                            "manifest.json"])
+
+
 class TestCatalogHttpRoutes(unittest.TestCase):
     def test_api_routes_are_not_file_lookups(self):
         original_ext = _mod.list_extensions

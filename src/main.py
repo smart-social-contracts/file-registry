@@ -395,6 +395,24 @@ def _overlap_error(namespace: str, path: str) -> str | None:
     return None
 
 
+def _read_target_error(namespace, path=None) -> str | None:
+    """A JSON error when ``namespace`` (and ``path`` in it) cannot name something to read, or None: the names a write
+    may use, so the registry's own records (``_acl.json``, ``_chunks``, a namespace's ``_meta.json`` and ``__versions``)
+    and ``..`` segments are never read as files."""
+    problem = _namespace_error(namespace) or (None if path is None else _path_error(path))
+    return json.dumps({"error": problem}) if problem else None
+
+
+def _namespace_of(location: str):
+    """``(namespace, path)`` for an HTTP ``location``: the longest registered namespace it lies in, and the file's path
+    inside it ("" for the namespace itself); None when it lies in none."""
+    best = None
+    for namespace in _load_namespaces():
+        if (location == namespace or location.startswith(namespace + "/")) and len(namespace) > len(best or ""):
+            best = namespace
+    return None if best is None else (best, location[len(best) + 1:])
+
+
 def _write_target_error(namespace, path) -> str | None:
     """A JSON error when a file may not be written or deleted at ``namespace``/``path``, or None."""
     problem = _namespace_error(namespace) or _path_error(path) or _overlap_error(namespace, path)
@@ -478,6 +496,9 @@ def list_files(args: text) -> text:
     """
     params = json.loads(args)
     namespace = params["namespace"]
+    refused = _read_target_error(namespace)
+    if refused:
+        return refused
     meta = _load_meta(namespace)
     files = meta.get("files", {})
     result = [
@@ -506,6 +527,9 @@ def get_file(args: text) -> text:
     params = json.loads(args)
     namespace = params["namespace"]
     path = params["path"].lstrip("/")
+    refused = _read_target_error(namespace, path)
+    if refused:
+        return refused
     fp = _file_path(namespace, path)
     try:
         with open(fp, "rb") as f:
@@ -546,6 +570,9 @@ def get_file_size(args: text) -> text:
     params = json.loads(args)
     namespace = params["namespace"]
     path = params["path"].lstrip("/")
+    refused = _read_target_error(namespace, path)
+    if refused:
+        return refused
 
     fp = _file_path(namespace, path)
     try:
@@ -578,6 +605,9 @@ def get_file_chunk(args: text) -> text:
     length = int(params.get("length", _MAX_CHUNK_READ_BYTES))
     if length <= 0 or length > _MAX_CHUNK_READ_BYTES:
         length = _MAX_CHUNK_READ_BYTES
+    refused = _read_target_error(namespace, path)
+    if refused:
+        return refused
 
     fp = _file_path(namespace, path)
     try:
@@ -1562,12 +1592,13 @@ def _handle_http(req: dict) -> dict:
         body = list_codices().encode("utf-8")
         return _http_response(200, body, "application/json")
 
-    parts = path.split("/", 1)
-    if len(parts) < 2:
-        body = json.dumps({"error": "Path must be /{namespace}/{file_path}"}).encode()
-        return _http_response(404, body, "application/json")
+    found = _namespace_of(path.rstrip("/"))
+    refused = (json.dumps({"error": f"Not found: {path}"}) if found is None
+               else _read_target_error(found[0], found[1] or None))
+    if refused:
+        return _http_response(404, refused.encode(), "application/json")
 
-    namespace, file_path = parts[0], parts[1]
+    namespace, file_path = found
 
     if not file_path:
         body = list_files(json.dumps({"namespace": namespace})).encode("utf-8")

@@ -105,6 +105,11 @@ Files are served at:
 https://{canister_id}.icp0.io/{namespace}/{path}
 ```
 
+`{namespace}` is the longest namespace holding files that the URL starts with, so `/ext/agora/1.0.0/manifest.json`
+is `manifest.json` of `ext/agora/1.0.0`. `/{namespace}/` lists its files. Reads take the names writes take: the
+registry's own records (`_acl.json`, `_chunks/`, a namespace's `_meta.json` and `__versions/`) and `..` segments are
+not served, over HTTP or by `get_file`, `get_file_size`, `get_file_chunk` and `list_files`.
+
 With CORS headers — suitable for:
 ```html
 <script type="module" src="https://{canister}.icp0.io/extensions/hello_world/main.js"></script>
