@@ -74,6 +74,8 @@ _mock_basilisk.query = lambda f: f
 _mock_basilisk.Record = _FakeRecord
 _mock_basilisk.text = str
 _mock_basilisk.update = lambda f: f
+_mock_basilisk.post_upgrade = lambda f: f
+_mock_basilisk.Duration = int
 _mock_basilisk.Vec = _Subscriptable
 
 sys.modules["basilisk"] = _mock_basilisk
@@ -988,6 +990,232 @@ class TestReadTargets(unittest.TestCase):
         listed = json.loads(self._http("/ext/a/1.0.0/")["body"])
         self.assertEqual(sorted(f["path"] for f in listed), ["docs/_meta.json", "frontend/_app/start.js",
                                                             "manifest.json"])
+
+
+class TestQuotas(unittest.TestCase):
+    """A namespace and a publisher hold at most so much; what is stored already stays, and nothing an upgrade does
+    removes or refuses it."""
+
+    ME, OTHER = "user-principal-1", "user-principal-2"
+
+    def setUp(self):
+        TestPublisherAcl.setUp(self)
+        self._saved = {name: getattr(_mod, name) for name in (
+            "PACKAGE_FILES_MAX", "PACKAGE_BYTES_MAX", "OTHER_FILES_MAX", "OTHER_BYTES_MAX",
+            "PUBLISHER_NAMESPACES_MAX", "PUBLISHER_BYTES_MAX", "INDEX_BATCH")}
+        _mod.PACKAGE_FILES_MAX, _mod.PACKAGE_BYTES_MAX = 5, 1000
+        _mod.PUBLISHER_NAMESPACES_MAX, _mod.PUBLISHER_BYTES_MAX = 3, 3000
+        _save_acl({"ext/a/1.0.0": [self.ME, self.OTHER], "ext/b/1.0.0": [self.ME], "ext/c/1.0.0": [self.ME],
+                   "ext/d/1.0.0": [self.ME]})
+        _mod._active_uploads.clear()
+
+    def tearDown(self):
+        for name, value in self._saved.items():
+            setattr(_mod, name, value)
+        _mod._active_uploads.clear()
+        TestPublisherAcl.tearDown(self)
+
+    def _as(self, who):
+        _mock_ic.set_caller(who)
+
+    def _store(self, namespace, path, size, who=None):
+        self._as(who or self.ME)
+        return json.loads(store_file(json.dumps({
+            "namespace": namespace, "path": path, "content_b64": base64.b64encode(b"x" * size).decode()})))
+
+    def _chunk(self, namespace, path, index, total, size):
+        return json.loads(_mod.store_file_chunk(json.dumps({
+            "namespace": namespace, "path": path, "chunk_index": index, "total_chunks": total,
+            "data_b64": base64.b64encode(b"y" * size).decode()})))
+
+    def _written(self):
+        return _mod._publisher_bytes()
+
+    # -- a namespace ---------------------------------------------------------------------------------------------
+
+    def test_a_package_holds_at_most_its_files_and_bytes_and_says_so(self):
+        for n in range(5):
+            self.assertTrue(self._store("ext/a/1.0.0", f"f{n}", 10)["ok"])
+        refused = self._store("ext/a/1.0.0", "f5", 10)["error"]
+        self.assertIn("namespace ext/a/1.0.0, a package, would hold 6 files: it would be 6 files; the limit is 5", refused)
+        self.assertIn("delete files it no longer needs", refused)
+        refused = self._store("ext/b/1.0.0", "big", 1001)["error"]
+        self.assertIn("would be 1,001 bytes; the limit is 1,000: make them smaller", refused)
+        self.assertNotIn("big", _load_meta("ext/b/1.0.0").get("files", {}))
+
+    def test_old_copies_go_before_a_write_is_refused(self):
+        self.assertTrue(self._store("ext/a/1.0.0", "f", 600)["ok"])
+        self.assertTrue(self._store("ext/a/1.0.0", "f", 600)["ok"])  # its first version would put it at 1,200
+        record = _load_meta("ext/a/1.0.0")["files"]["f"]
+        self.assertEqual((record["current_version"], record["history"]), (2, []))
+        self.assertFalse(os.path.exists(_mod._version_file("ext/a/1.0.0", "f", 1)))
+        for _ in range(10):  # fixing one file again and again never locks its publisher out
+            self.assertTrue(self._store("ext/a/1.0.0", "f", 600)["ok"])
+        self.assertIn("error", self._store("ext/a/1.0.0", "g", 500))  # the current files alone would be over
+
+    def test_a_controller_is_not_limited(self):
+        _mock_ic.set_controller(True)
+        self.assertTrue(self._store("ext/a/1.0.0", "huge", 5000)["ok"])
+
+    # -- a publisher ---------------------------------------------------------------------------------------------
+
+    def test_bytes_count_for_whoever_wrote_them(self):
+        self.assertTrue(self._store("ext/a/1.0.0", "mine", 300)["ok"])
+        self.assertTrue(self._store("ext/a/1.0.0", "theirs", 200, who=self.OTHER)["ok"])
+        self.assertTrue(self._store("ext/a/1.0.0", "mine", 100, who=self.OTHER)["ok"])  # my version stays as a copy
+        self.assertEqual(self._written(), {self.ME: 300, self.OTHER: 300})
+        self._as(self.OTHER)
+        self.assertTrue(json.loads(_mod.delete_file(json.dumps({"namespace": "ext/a/1.0.0", "path": "mine"})))["ok"])
+        self.assertEqual(self._written(), {self.OTHER: 200})
+
+    def test_a_publisher_has_its_limit_of_bytes_and_of_namespaces(self):
+        _mod.PACKAGE_BYTES_MAX = 2000  # here a package holds more than the publisher may write in all
+        for ns in ("ext/a/1.0.0", "ext/b/1.0.0", "ext/c/1.0.0"):
+            self.assertTrue(self._store(ns, "f", 900)["ok"])
+        refused = self._store("ext/d/1.0.0", "f", 10)["error"]
+        self.assertIn("the namespaces you have created would be 4 namespaces; the limit is 3", refused)
+        self.assertIn("ask the registry's operator for a higher limit", refused)
+        refused = self._store("ext/a/1.0.0", "g", 400)["error"]
+        self.assertIn("the bytes you have published would be 3,100 bytes; the limit is 3,000", refused)
+        self.assertNotIn("ext/d/1.0.0", _load_namespaces())
+
+    def test_an_operator_raises_one_publishers_limit(self):
+        self._as(self.ME)
+        self.assertIn("controller", json.loads(_mod.set_publisher_limit(json.dumps(
+            {"principal": self.ME, "namespaces": 10, "bytes": 10_000})))["error"])
+        _mock_ic.set_controller(True)
+        self.assertIn("error", json.loads(_mod.set_publisher_limit(json.dumps(
+            {"principal": self.ME, "namespaces": -1, "bytes": 1}))))
+        self.assertTrue(json.loads(_mod.set_publisher_limit(json.dumps(
+            {"principal": self.ME, "namespaces": 10, "bytes": 10_000})))["ok"])
+        _mock_ic.set_controller(False)
+        for ns in ("ext/a/1.0.0", "ext/b/1.0.0", "ext/c/1.0.0", "ext/d/1.0.0"):
+            self.assertTrue(self._store(ns, "f", 900)["ok"], ns)
+
+    def test_a_principal_that_publishes_everywhere_has_no_publisher_limit_but_the_namespace_caps(self):
+        _save_acl({"*": [self.ME]})
+        for n in range(4):
+            self.assertTrue(self._store(f"ext/n{n}/1.0.0", "f", 900)["ok"])
+        self.assertIn("error", self._store("ext/n0/1.0.0", "g", 200))  # its package is still 1,000 bytes at most
+
+    # -- chunked uploads -----------------------------------------------------------------------------------------
+
+    def test_chunks_are_numbered_below_their_total_and_come_within_the_window(self):
+        self._as(self.ME)
+        self.assertIn("is not one of the 3 chunks", self._chunk("ext/a/1.0.0", "w", 3, 3, 10)["error"])
+        self.assertIn("is not one of the 0 chunks", self._chunk("ext/a/1.0.0", "w", 0, 0, 10)["error"])
+        self.assertTrue(self._chunk("ext/a/1.0.0", "w", 0, 20, 10)["ok"])
+        self.assertIn("more than 8 ahead of chunk 1", self._chunk("ext/a/1.0.0", "w", 10, 20, 10)["error"])
+        self.assertTrue(self._chunk("ext/a/1.0.0", "w", 9, 20, 10)["ok"])  # out of order within the window
+
+    def test_an_upload_over_the_cap_is_refused_as_it_comes_in_and_its_staging_removed(self):
+        self._as(self.ME)
+        self.assertTrue(self._chunk("ext/a/1.0.0", "w", 0, 3, 400)["ok"])
+        self.assertTrue(self._chunk("ext/a/1.0.0", "w", 2, 3, 400)["ok"])  # staged
+        self.assertIn("with this upload, would be 1,200 bytes", self._chunk("ext/a/1.0.0", "w", 1, 3, 400)["error"])
+        self.assertEqual([n for n in os.listdir(_mod.CHUNKS_DIR) if n != "_uploads.json"], [])
+
+    def test_an_upload_not_finished_in_a_day_and_staging_left_by_an_upgrade_are_removed(self):
+        self._as(self.ME)
+        self.assertTrue(self._chunk("ext/a/1.0.0", "old", 0, 2, 10)["ok"])
+        uploads = _mod._load_json(_mod._uploads_file(), {})
+        for record in uploads.values():
+            record["started"] -= _mod.STAGING_MAX_AGE + 1
+        _mod._save_json(_mod._uploads_file(), uploads)
+        with open(os.path.join(_mod.CHUNKS_DIR, "f" * 64 + "_0003"), "wb") as f:  # an upload before the upgrade
+            f.write(b"left")
+        _mod._active_uploads.clear()  # as an upgrade leaves it
+        self.assertTrue(self._chunk("ext/b/1.0.0", "new", 0, 2, 10)["ok"])
+        left = sorted(n for n in os.listdir(_mod.CHUNKS_DIR) if n != "_uploads.json")
+        self.assertEqual(left, [_mod._staging_key("ext/b/1.0.0", "new") + "__assembly"])
+
+    def test_a_chunked_file_is_counted_and_capped_when_it_is_finished(self):
+        self._as(self.ME)
+        self.assertTrue(self._chunk("ext/a/1.0.0", "w", 0, 2, 300)["ok"])
+        self.assertTrue(self._chunk("ext/a/1.0.0", "w", 1, 2, 300)["ok"])
+        self.assertTrue(json.loads(_mod.finalize_chunked_file(json.dumps({"namespace": "ext/a/1.0.0", "path": "w"})))[
+            "ok"])
+        self.assertEqual(self._written(), {self.ME: 600})
+        self.assertEqual(_load_namespaces()["ext/a/1.0.0"]["total_bytes"], 600)
+
+    # -- the listings --------------------------------------------------------------------------------------------
+
+    def test_the_listings_read_what_writes_keep_and_walk_no_namespace(self):
+        _mock_ic.set_controller(True)
+        self._store("ext/a/1.0.0", "manifest.json", 0)
+        self._as(self.ME)
+        store_file(json.dumps({"namespace": "ext/a/1.0.0", "path": "manifest.json",
+                               "content_b64": base64.b64encode(b'{"name": "a"}').decode()}))
+        self._store("ext/a/1.0.0", "backend/entry.py", 30)
+        before = (_mod._load_meta, _mod._read_manifest)
+        _mod._load_meta = _mod._read_manifest = lambda *a: (_ for _ in ()).throw(AssertionError("walked"))
+        try:
+            listed = {n["namespace"]: n for n in json.loads(_mod.list_namespaces())}
+            self.assertEqual((listed["ext/a/1.0.0"]["file_count"], listed["ext/a/1.0.0"]["total_bytes"]), (2, 43))
+            (ext,) = json.loads(_mod.list_extensions())
+            self.assertEqual((ext["ext_id"], ext["manifest"]), ("a", {"name": "a"}))
+            self.assertEqual(json.loads(_mod.get_stats())["total_files"], 2)
+        finally:
+            _mod._load_meta, _mod._read_manifest = before
+
+    def test_a_write_that_is_not_the_manifest_leaves_the_catalog_as_it_is(self):
+        self._as(self.ME)
+        store_file(json.dumps({"namespace": "ext/a/1.0.0", "path": "manifest.json",
+                               "content_b64": base64.b64encode(b'{"name": "a"}').decode()}))
+        catalog = _mod._registry_file("_catalog.json")
+        with open(catalog) as f:
+            kept = f.read()
+        os.remove(catalog)
+        self._store("ext/a/1.0.0", "frontend/x.js", 10)
+        self.assertFalse(os.path.exists(catalog))  # not written again
+        with open(catalog, "w") as f:
+            f.write(kept)
+
+    # -- an upgrade ----------------------------------------------------------------------------------------------
+
+    def _stored_before(self, namespace, owner, files):
+        """A namespace as a registry from before the quotas left it: no counts, no writers recorded."""
+        namespaces = _load_namespaces()
+        namespaces[namespace] = {"namespace": namespace, "created": 1, "owner": owner, "description": ""}
+        _save_namespaces(namespaces)
+        meta = {"files": {}}
+        for path, size in files.items():
+            fp = _file_path(namespace, path)
+            os.makedirs(os.path.dirname(fp), exist_ok=True)
+            with open(fp, "wb") as f:
+                f.write(b"z" * size)
+            meta["files"][path] = {"size": size, "content_type": "text/plain", "sha256": "", "updated": 1,
+                                   "current_version": 1, "history": []}
+        _save_meta(namespace, meta)
+
+    def test_an_upgrade_counts_what_is_stored_removes_nothing_and_refuses_nothing(self):
+        for n in range(25):
+            self._stored_before(f"ext/old{n}/1.0.0", self.OTHER, {"manifest.json": 2})
+        self._stored_before("ext/a/1.0.0", self.ME, {f"f{n}": 300 for n in range(8)})  # over both of its caps
+        timers = []
+        _mock_ic.set_timer = lambda delay, fn: timers.append(fn)
+        try:
+            _mod.post_upgrade_()
+            ticks = 0
+            while timers:
+                timers.pop(0)()
+                ticks += 1
+        finally:
+            del _mock_ic.set_timer
+        self.assertEqual(ticks, 3)  # 26 namespaces, 10 at a time
+        self.assertTrue(all("file_count" in i for i in _load_namespaces().values()))
+        self.assertEqual(self._written(), {self.OTHER: 50, self.ME: 2400})
+        self.assertEqual(len(_load_meta("ext/a/1.0.0")["files"]), 8)  # nothing was removed
+        self.assertEqual(base64.b64decode(json.loads(_mod.get_file(json.dumps(
+            {"namespace": "ext/a/1.0.0", "path": "f0"})))["content_b64"]), b"z" * 300)
+        self.assertIn("error", self._store("ext/a/1.0.0", "f0", 300))  # a write that keeps it over is refused
+        self._as(self.ME)
+        self.assertTrue(json.loads(_mod.delete_file(json.dumps({"namespace": "ext/a/1.0.0", "path": "f7"})))["ok"])
+
+    def test_a_write_counts_a_namespace_stored_before_the_upgrade_first(self):
+        self._stored_before("ext/a/1.0.0", self.ME, {"f": 100})
+        self.assertTrue(self._store("ext/a/1.0.0", "g", 50)["ok"])  # no timer has run
+        self.assertEqual(self._written(), {self.ME: 150})
 
 
 class TestCatalogHttpRoutes(unittest.TestCase):

@@ -52,6 +52,7 @@ same method with other arguments.
 | grant_publish | refused | refused | refused | refused | refused | allowed | refused | refused | allowed | a granter, for a version namespace of a package the grantee publishes |
 | set_namespace_approval | refused | refused | refused | refused | refused | refused | allowed | refused | allowed | an approver; a controller's record names the controller, whom realms do not trust by default |
 | revoke_publish | refused | refused | refused | refused | refused | refused | refused | refused | allowed | controller only |
+| set_publisher_limit | refused | refused | refused | refused | refused | refused | refused | refused | allowed | controller only: one publisher's namespaces and bytes |
 | store_file_chunk | refused | refused | allowed | refused | allowed | refused | refused | refused | allowed | publisher or controller |
 | store_file_chunk [registry records] | invalid | invalid | invalid | invalid | invalid | invalid | invalid | invalid | invalid | namespace `""`, path `_acl.json` |
 | finalize_chunked_file | refused | refused | allowed | refused | allowed | refused | refused | refused | allowed | publisher or controller |

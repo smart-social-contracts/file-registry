@@ -89,7 +89,7 @@ def _load_main():
     fake = type(sys)("basilisk")
     for name, value in {"blob": bytes, "nat16": int, "text": str, "Opt": _Generic, "Vec": _Generic,
                         "Principal": _Principal, "Record": object, "query": lambda f: f,
-                        "update": lambda f: f}.items():
+                        "update": lambda f: f, "post_upgrade": lambda f: f, "Duration": int}.items():
         setattr(fake, name, value)
     fake.ic = _Ic()
     saved = sys.modules.get("basilisk")
@@ -275,6 +275,8 @@ CALLS = {
         _j(namespace="ext/pkg/2.0.0", principal=PRINCIPALS["publisher"]))),
     "set_namespace_approval": (None, lambda: main.set_namespace_approval(_j(namespace=TARGET, status="rejected"))),
     "revoke_publish": (None, lambda: main.revoke_publish(_j(namespace=TARGET, principal=PRINCIPALS["publisher"]))),
+    "set_publisher_limit": (None, lambda: main.set_publisher_limit(
+        _j(principal=PRINCIPALS["publisher"], namespaces=300, bytes=200_000_000))),
     "store_file_chunk": (None, lambda: main.store_file_chunk(
         _j(namespace=TARGET, path="big.wasm", chunk_index=0, total_chunks=2, data_b64=_b64(b"\0asm")))),
     "finalize_chunked_file": (_start_chunked_upload, lambda: main.finalize_chunked_file(

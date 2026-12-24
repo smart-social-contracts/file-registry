@@ -81,6 +81,7 @@ A controller makes a canister a granter with `grant_publish {"namespace": "_gran
 | Method | Args | Description |
 |---|---|---|
 | `revoke_publish(args)` | `{namespace, principal}` | Revoke upload access |
+| `set_publisher_limit(args)` | `{principal, namespaces, bytes}` | What one publisher may have, instead of the defaults (see Quotas) |
 | `delete_namespace(args)` | `{namespace}` | Delete namespace + all files |
 | `update_namespace(args)` | `{namespace, description}` | Update namespace metadata |
 
@@ -185,6 +186,33 @@ make build-frontend   # frontend/dist only (npm ci + vite build)
 
 `make build` produces the wasm and `frontend/dist`. The Realms and GaaS sheets
 install the published release instead of these local paths.
+
+## Quotas
+
+Everyone but a controller is held to these; what is stored already stays readable and is never removed by them.
+
+| | files | bytes (current files and the old copies kept) |
+|---|---|---|
+| a package namespace (`ext/`, `codex/`, `assistant/`) | 100 | 8 MB, what a realm installs at most |
+| any other namespace (a built frontend, a wasm, a release's list, branding) | 2,000 | 50 MB |
+
+When a write would put a namespace over its bytes, its oldest kept copies go first (the version being replaced
+last); only its current files alone refuse a write. A namespace over a cap takes any delete, and no write that keeps
+it over.
+
+A publisher that is neither a controller nor on the `*` ACL creates at most 200 namespaces and has at most 100 MB
+written by it (each file and kept copy counts for whoever wrote it). `set_publisher_limit` changes that for one
+principal.
+
+A chunked upload numbers its chunks 0 to `total_chunks - 1` and sends them at most 8 ahead of the next one expected;
+one that is over a namespace's or its publisher's bytes is refused as its chunks come in. An upload not finished in a
+day is removed with its staged chunks.
+
+Every refusal says which limit, how much is used, and what to do.
+
+The listings (`/`, `list_namespaces`, `list_extensions`, `list_codices`, `get_stats`) read what each write keeps
+(a namespace's counts, a package's manifest), not every namespace. After an upgrade, the namespaces stored before are
+counted in the background, ten at a time.
 
 ## File size limits
 

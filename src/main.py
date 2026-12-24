@@ -26,9 +26,11 @@ from typing import Tuple
 
 from basilisk import (
     blob,
+    Duration,
     ic,
     nat16,
     Opt,
+    post_upgrade,
     Principal,
     query,
     Record,
@@ -287,6 +289,7 @@ def _trim_old_versions(namespace: str, path: str, meta: dict):
     if not file_info:
         return
     history = file_info.get("history", [])
+    changes = {}
     while len(history) > MAX_VERSIONS:
         oldest = history.pop(0)
         vfp = _version_file(namespace, path, oldest["version"])
@@ -294,7 +297,10 @@ def _trim_old_versions(namespace: str, path: str, meta: dict):
             os.remove(vfp)
         except FileNotFoundError:
             pass
+        writer = _writer(oldest, namespace)
+        changes[writer] = changes.get(writer, 0) - int(oldest.get("size", 0) or 0)
     file_info["history"] = history
+    _add_publisher_bytes(changes)
 
 
 def _delete_all_versions(namespace: str, path: str):
@@ -328,6 +334,264 @@ def _guess_content_type(path: str) -> str:
         if path.endswith(ext):
             return ct
     return "application/octet-stream"
+
+
+# ---------------------------------------------------------------------------
+# Quotas
+# ---------------------------------------------------------------------------
+#
+# A namespace holds at most so many files and bytes (its current files and the old copies kept in __versions), for
+# everyone but a controller. A package namespace takes what a realm installs at most (INSTALL_FILES_MAX and
+# INSTALL_BYTES_MAX in realms-gos; our largest package has 58 files and 0.6 MB); any other (a built frontend, a wasm,
+# a release's list, branding) takes what a built frontend needs with room (ours: 122 files, 5.5 MB). A publisher
+# who is neither a controller nor holds "*" creates at most so many namespaces and has at most so many bytes written
+# by them, which a controller may raise for one principal (set_publisher_limit). What is stored already stays
+# readable and is never removed: a namespace over a cap takes no write that keeps it over, and takes any delete.
+
+PACKAGE_FILES_MAX, PACKAGE_BYTES_MAX = 100, 8_000_000
+OTHER_FILES_MAX, OTHER_BYTES_MAX = 2_000, 50_000_000
+PUBLISHER_NAMESPACES_MAX, PUBLISHER_BYTES_MAX = 200, 100_000_000
+CHUNK_WINDOW = 8  # how far ahead of the next expected chunk one may arrive; our uploaders send them in order
+STAGING_MAX_AGE = 24 * 3600 * 1_000_000_000  # ns: a chunked upload not finished in a day is removed
+INDEX_BATCH = 10  # namespaces indexed per timer tick after an upgrade
+
+
+def _registry_file(name: str) -> str:
+    return os.path.join(REGISTRY_DIR, name)
+
+
+def _load_json(path: str, default):
+    try:
+        with open(path, "r") as f:
+            return json.loads(f.read())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return default
+
+
+def _save_json(path: str, value) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(json.dumps(value))
+
+
+def _namespace_caps(namespace: str) -> tuple:
+    """``(files, bytes, what)``: what ``namespace`` may hold."""
+    if namespace.split("/")[0] in DELEGABLE_KINDS:
+        return PACKAGE_FILES_MAX, PACKAGE_BYTES_MAX, "a package"
+    return OTHER_FILES_MAX, OTHER_BYTES_MAX, "a namespace"
+
+
+def _usage(meta: dict) -> tuple:
+    """``(files, bytes of the current files, bytes of the old copies kept)`` of a namespace's index."""
+    files = meta.get("files", {})
+    current = sum(int(info.get("size", 0) or 0) for info in files.values())
+    kept = sum(int(h.get("size", 0) or 0) for info in files.values() for h in info.get("history", []))
+    return len(files), current, kept
+
+
+def _writer(entry: dict, namespace: str) -> str:
+    """Who wrote a file or a kept copy: as recorded, else (written before this was kept) the namespace's owner."""
+    return entry.get("by") or _load_namespaces().get(namespace, {}).get("owner", "")
+
+
+def _publisher_limit(principal: str) -> tuple:
+    """``(namespaces, bytes)`` ``principal`` may have, or None when no limit applies to it (a controller, or a
+    principal that may publish on every namespace)."""
+    if ic.is_controller(ic.caller()) or principal in _load_acl().get(WILDCARD_NAMESPACE, []):
+        return None
+    own = _load_json(_registry_file("_publisher_limits.json"), {}).get(principal) or {}
+    return (int(own.get("namespaces", PUBLISHER_NAMESPACES_MAX)), int(own.get("bytes", PUBLISHER_BYTES_MAX)))
+
+
+def _publisher_bytes() -> dict:
+    return _load_json(_registry_file("_publishers.json"), {})
+
+
+def _add_publisher_bytes(changes: dict) -> None:
+    """Add each principal's byte change (negative for bytes removed) to what they have written."""
+    changes = {p: d for p, d in changes.items() if p and d}
+    if not changes:
+        return
+    totals = _publisher_bytes()
+    for principal, delta in changes.items():
+        total = int(totals.get(principal, 0)) + int(delta)
+        if total > 0:
+            totals[principal] = total
+        else:
+            totals.pop(principal, None)
+    _save_json(_registry_file("_publishers.json"), totals)
+
+
+def _limit_refusal(what: str, used: int, cap: int, unit: str, remedy: str) -> str:
+    return json.dumps({"error": f"{what} would be {used:,} {unit}; the limit is {cap:,}: {remedy}"})
+
+
+def _make_room(namespace: str, path: str, meta: dict, new_size: int, caller_str: str) -> tuple:
+    """Before ``path`` of ``namespace`` is written with ``new_size`` bytes by ``caller_str``: ``(refusal, keep)``.
+    ``refusal`` is a JSON refusal when the namespace's caps or the writer's limit do not allow the write (else None),
+    ``keep`` whether the version it replaces is to be kept as a copy. Old copies go, oldest first and the replaced
+    version last, before a write is refused: only the current files alone refuse it. A controller is not limited."""
+    if ic.is_controller(ic.caller()):
+        return None, True
+    files_cap, bytes_cap, kind = _namespace_caps(namespace)
+    files = meta.get("files", {})
+    old = files.get(path)
+    count = len(files) + (0 if old else 1)
+    current = sum(int(i.get("size", 0) or 0) for p, i in files.items() if p != path) + new_size
+    if count > files_cap:
+        return _limit_refusal(f"namespace {namespace}, {kind}, would hold {count} files: it", count, files_cap,
+                              "files", "delete files it no longer needs, or publish fewer"), True
+    if current > bytes_cap:
+        return _limit_refusal(f"the current files of namespace {namespace}, {kind},", current, bytes_cap, "bytes",
+                              "make them smaller, or delete files it no longer needs"), True
+    candidates = sorted(((h.get("updated", 0), p, h) for p, i in files.items() for h in i.get("history", [])),
+                        key=lambda k: k[0])
+    if old:
+        candidates.append((None, path, old))  # the version replaced, kept as a copy unless room is needed
+    kept_bytes = sum(int(h.get("size", 0) or 0) for _t, _p, h in candidates)
+    drop = []
+    for entry in candidates:
+        if current + kept_bytes <= bytes_cap:
+            break
+        drop.append(entry)
+        kept_bytes -= int(entry[2].get("size", 0) or 0)
+    changes = {}
+    for _t, _p, h in drop:
+        writer = _writer(h, namespace)
+        changes[writer] = changes.get(writer, 0) - int(h.get("size", 0) or 0)
+    limit = _publisher_limit(caller_str)
+    if limit is not None:
+        after = int(_publisher_bytes().get(caller_str, 0)) + new_size + changes.get(caller_str, 0)
+        if after > limit[1]:
+            return _limit_refusal("the bytes you have published", after, limit[1], "bytes",
+                                  "delete files you no longer need, or ask the registry's operator for a higher limit"), True
+    keep = True
+    for updated, p, h in drop:
+        if updated is None:
+            keep = False  # the version replaced is not kept
+            continue
+        try:
+            os.remove(_version_file(namespace, p, h["version"]))
+        except FileNotFoundError:
+            pass
+        files[p]["history"] = [x for x in files[p].get("history", []) if x is not h]
+    _add_publisher_bytes(changes)
+    return None, keep
+
+
+def _upload_refusal(namespace: str, path: str, size: int, caller_str: str) -> str | None:
+    """While a chunked upload of ``path`` comes in: a JSON refusal when its ``size`` bytes so far are already more than
+    the namespace's current files or the uploader may take, else None (finalize_chunked_file checks it all)."""
+    if ic.is_controller(ic.caller()):
+        return None
+    _files_cap, bytes_cap, kind = _namespace_caps(namespace)
+    others = sum(int(i.get("size", 0) or 0) for p, i in _load_meta(namespace).get("files", {}).items() if p != path)
+    if others + size > bytes_cap:
+        return _limit_refusal(f"the current files of namespace {namespace}, {kind}, with this upload,", others + size,
+                              bytes_cap, "bytes", "make the file smaller, or delete files it no longer needs")
+    limit = _publisher_limit(caller_str)
+    if limit is not None and int(_publisher_bytes().get(caller_str, 0)) + size > limit[1]:
+        return _limit_refusal("the bytes you have published, with this upload,",
+                              int(_publisher_bytes().get(caller_str, 0)) + size, limit[1], "bytes",
+                              "delete files you no longer need, or ask the registry's operator for a higher limit")
+    return None
+
+
+# What the listing routes read, kept as writes happen so that a paid GET does not walk every namespace: a namespace's
+# file count and bytes in its _namespaces.json entry, and the manifests of ext/ and codex/ namespaces in _catalog.json.
+# A namespace stored before these were kept has no "file_count" yet: after an upgrade a timer indexes INDEX_BATCH of
+# them at a time, a write indexes the one it touches first, and until then a listing reads that one as before.
+
+def _catalog_manifests() -> dict:
+    return _load_json(_registry_file("_catalog.json"), {}).get("manifests", {})
+
+
+def _record_namespace(namespace: str, meta, manifest_changed: bool) -> None:
+    """Keep what the listings read of ``namespace`` after a write: its counts from its index ``meta`` (None when the
+    namespace is gone), and its manifest when ``manifest_changed``."""
+    namespaces = _load_namespaces()
+    if meta is not None and namespace in namespaces:
+        count, current, kept = _usage(meta)
+        namespaces[namespace].update(file_count=count, total_bytes=current, kept_bytes=kept)
+        _save_namespaces(namespaces)
+    if manifest_changed and namespace.split("/")[0] in ("ext", "codex"):
+        catalog = _load_json(_registry_file("_catalog.json"), {})
+        manifests = catalog.setdefault("manifests", {})
+        manifest = _read_manifest(namespace) if meta is not None else None
+        if manifest is None:
+            manifests.pop(namespace, None)
+        else:
+            manifests[namespace] = manifest
+        _save_json(_registry_file("_catalog.json"), catalog)
+
+
+def _indexed(info: dict) -> bool:
+    return "file_count" in info
+
+
+def _index_namespace(namespace: str) -> None:
+    """Index a namespace stored before quotas were kept: its listing entry, and the bytes of its files and kept copies
+    for whoever wrote them (its owner for those written before writers were recorded). Once only."""
+    info = _load_namespaces().get(namespace)
+    if info is None or _indexed(info):
+        return
+    meta = _load_meta(namespace)
+    changes = {}
+    for record in meta.get("files", {}).values():
+        for entry in [record] + list(record.get("history", [])):
+            writer = entry.get("by") or info.get("owner", "")
+            changes[writer] = changes.get(writer, 0) + int(entry.get("size", 0) or 0)
+    _add_publisher_bytes(changes)
+    _record_namespace(namespace, meta, manifest_changed=True)
+
+
+def _index_pending(batch: int = INDEX_BATCH) -> int:
+    """Index up to ``batch`` namespaces not indexed yet; returns how many are left."""
+    pending = [ns for ns, info in _load_namespaces().items() if not _indexed(info)]
+    for namespace in pending[:batch]:
+        _index_namespace(namespace)
+    return max(0, len(pending) - batch)
+
+
+def _schedule_index(delay_s: int = 0) -> None:
+    def tick():
+        if _index_pending() > 0:
+            _schedule_index(1)
+
+    ic.set_timer(Duration(delay_s), tick)
+
+
+@post_upgrade
+def post_upgrade_() -> None:
+    """Nothing stored is changed or refused by an upgrade: the namespaces stored before the quotas are indexed in the
+    background, a few at a time."""
+    _schedule_index(0)
+
+
+def _bytes_of(namespace: str, records: list, sign: int) -> dict:
+    """The bytes of file ``records`` and their kept copies, by writer, times ``sign``."""
+    changes = {}
+    for record in records:
+        for entry in [record] + list(record.get("history", [])):
+            writer = _writer(entry, namespace)
+            changes[writer] = changes.get(writer, 0) + sign * int(entry.get("size", 0) or 0)
+    return changes
+
+
+def _namespace_limit_refusal(namespace: str, caller_str: str) -> str | None:
+    """A JSON refusal when ``caller_str`` may not create ``namespace`` (it is new and they have created their limit
+    of namespaces), else None."""
+    namespaces = _load_namespaces()
+    if namespace in namespaces:
+        return None
+    limit = _publisher_limit(caller_str)
+    if limit is None:
+        return None
+    owned = sum(1 for info in namespaces.values() if info.get("owner") == caller_str) + 1
+    if owned > limit[0]:
+        return _limit_refusal("the namespaces you have created", owned, limit[0], "namespaces",
+                              "publish into the ones you have, or ask the registry's operator for a higher limit")
+    return None
 
 
 def _ensure_namespace_exists(namespace: str, caller_str: str):
@@ -475,12 +739,10 @@ def list_namespaces() -> text:
     namespaces = _load_namespaces()
     result = []
     for ns_name, ns_info in namespaces.items():
-        meta = _load_meta(ns_name)
-        files = meta.get("files", {})
-        total_bytes = sum(f.get("size", 0) for f in files.values())
+        file_count, total_bytes = _listed_counts(ns_name, ns_info)
         result.append({
             "namespace": ns_name,
-            "file_count": len(files),
+            "file_count": file_count,
             "total_bytes": total_bytes,
             "created": ns_info.get("created", 0),
             "owner": ns_info.get("owner", ""),
@@ -701,17 +963,34 @@ def _read_manifest(namespace: str):
     return manifest if isinstance(manifest, dict) else None
 
 
+def _listed_counts(namespace: str, info: dict) -> tuple:
+    """``(files, bytes of the current files)`` of a namespace, as kept in its entry, or read from its index for one not
+    indexed yet."""
+    if _indexed(info):
+        return int(info.get("file_count", 0)), int(info.get("total_bytes", 0))
+    files = _load_meta(namespace).get("files", {})
+    return len(files), sum(int(f.get("size", 0) or 0) for f in files.values())
+
+
+def _listed_manifest(namespace: str, namespaces: dict, manifests: dict):
+    """The manifest a listing shows for ``namespace``: as kept in the catalog, or read for one not indexed yet."""
+    if _indexed(namespaces.get(namespace, {})):
+        return manifests.get(namespace)
+    return _read_manifest(namespace)
+
+
 def _package_versions(namespaces: dict, prefix: str) -> list:
     """Versions under `prefix` (e.g. "ext/voting/") whose manifest.json exists,
     sorted by semver ascending."""
     versions = []
+    manifests = _catalog_manifests()
     for ns_name in namespaces:
         if not ns_name.startswith(prefix):
             continue
         version = ns_name[len(prefix):]
         if not version or "/" in version:
             continue
-        if _read_manifest(ns_name) is None:
+        if _listed_manifest(ns_name, namespaces, manifests) is None:
             continue
         versions.append(version)
     versions.sort(key=_parse_semver)
@@ -742,13 +1021,14 @@ def list_extensions() -> text:
     `manifest` is the latest version's manifest.json.
     """
     namespaces = _load_namespaces()
+    manifests = _catalog_manifests()
     extensions = {}
     for ns_name in namespaces:
         split = _split_package_namespace(ns_name, NS_PREFIX_EXT)
         if split is None:
             continue
         ext_id, version = split
-        if _read_manifest(ns_name) is None:
+        if _listed_manifest(ns_name, namespaces, manifests) is None:
             continue
         extensions.setdefault(ext_id, {"ext_id": ext_id, "versions": []})
         extensions[ext_id]["versions"].append(version)
@@ -758,7 +1038,7 @@ def list_extensions() -> text:
         info["versions"].sort(key=_parse_semver)
         latest = info["versions"][-1]
         info["latest"] = latest
-        info["manifest"] = _read_manifest(f"{NS_PREFIX_EXT}{ext_id}/{latest}")
+        info["manifest"] = _listed_manifest(f"{NS_PREFIX_EXT}{ext_id}/{latest}", namespaces, manifests)
         result.append(info)
     return json.dumps(result)
 
@@ -777,6 +1057,7 @@ def list_codices() -> text:
     `namespace_prefix` is that of the latest version — what clients should read.
     """
     namespaces = _load_namespaces()
+    manifests = _catalog_manifests()
     codices = {}
     for ns_name in namespaces:
         if ns_name.startswith(NS_PREFIX_CODEX):
@@ -788,7 +1069,7 @@ def list_codices() -> text:
         split = _split_package_namespace(ns_name, prefix)
         if split is None:
             continue
-        manifest = _read_manifest(ns_name)
+        manifest = _listed_manifest(ns_name, namespaces, manifests)
         if manifest is None:
             continue
         if tag == "ext" and manifest.get("kind") != "codex":
@@ -873,11 +1154,10 @@ def get_stats() -> text:
     namespaces = _load_namespaces()
     total_files = 0
     total_bytes = 0
-    for ns_name in namespaces:
-        meta = _load_meta(ns_name)
-        files = meta.get("files", {})
-        total_files += len(files)
-        total_bytes += sum(f.get("size", 0) for f in files.values())
+    for ns_name, ns_info in namespaces.items():
+        file_count, size = _listed_counts(ns_name, ns_info)
+        total_files += file_count
+        total_bytes += size
     return json.dumps({
         "namespaces": len(namespaces),
         "total_files": total_files,
@@ -1036,12 +1316,19 @@ def store_file(args: text) -> text:
         return json.dumps({"error": f"Invalid base64: {e}"})
 
     caller_str = ic.caller().to_str()
-    _ensure_namespace_exists(namespace, caller_str)
-
+    refused = _namespace_limit_refusal(namespace, caller_str)
+    if refused:
+        return refused
+    _index_namespace(namespace)  # one stored before the quotas is counted before its counts change
     meta = _load_meta(namespace)
+    refused, keep = _make_room(namespace, path, meta, len(content), caller_str)
+    if refused:
+        return refused
+    _ensure_namespace_exists(namespace, caller_str)
     old_info = meta.get("files", {}).get(path)
 
-    _archive_current_version(namespace, path, meta)
+    if keep:
+        _archive_current_version(namespace, path, meta)
 
     fp = _file_path(namespace, path)
     os.makedirs(os.path.dirname(fp), exist_ok=True)
@@ -1054,7 +1341,7 @@ def store_file(args: text) -> text:
     new_version = prev_version + 1
 
     history = (old_info.get("history", []) if old_info else [])[:]
-    if old_info:
+    if old_info and keep:
         history.append({
             "version": prev_version,
             "size": old_info.get("size", 0),
@@ -1062,6 +1349,7 @@ def store_file(args: text) -> text:
             "sha256_source": _sha256_source(old_info),
             "content_type": old_info.get("content_type", ""),
             "updated": old_info.get("updated", 0),
+            "by": _writer(old_info, namespace),
         })
 
     meta.setdefault("files", {})[path] = {
@@ -1072,9 +1360,12 @@ def store_file(args: text) -> text:
         "updated": now,
         "current_version": new_version,
         "history": history,
+        "by": caller_str,
     }
     _trim_old_versions(namespace, path, meta)
     _save_meta(namespace, meta)
+    _add_publisher_bytes({caller_str: len(content)})
+    _record_namespace(namespace, meta, manifest_changed=path == "manifest.json")
 
     return json.dumps({
         "ok": True,
@@ -1101,6 +1392,7 @@ def delete_file(args: text) -> text:
     if err:
         return err
 
+    _index_namespace(namespace)
     fp = _file_path(namespace, path)
     try:
         os.remove(fp)
@@ -1110,8 +1402,10 @@ def delete_file(args: text) -> text:
     _delete_all_versions(namespace, path)
 
     meta = _load_meta(namespace)
-    meta.get("files", {}).pop(path, None)
+    record = meta.get("files", {}).pop(path, None)
     _save_meta(namespace, meta)
+    _add_publisher_bytes(_bytes_of(namespace, [record] if record else [], sign=-1))
+    _record_namespace(namespace, meta, manifest_changed=path == "manifest.json")
 
     return json.dumps({"ok": True, "namespace": namespace, "path": path})
 
@@ -1157,7 +1451,9 @@ def delete_namespace(args: text) -> text:
     if namespace not in namespaces:
         return json.dumps({"error": f"Namespace '{namespace}' not found"})
 
+    _index_namespace(namespace)
     meta = _load_meta(namespace)
+    _add_publisher_bytes(_bytes_of(namespace, list(meta.get("files", {}).values()), sign=-1))
     for path in list(meta.get("files", {}).keys()):
         _delete_all_versions(namespace, path)
         fp = _file_path(namespace, path)
@@ -1174,12 +1470,33 @@ def delete_namespace(args: text) -> text:
 
     del namespaces[namespace]
     _save_namespaces(namespaces)
+    _record_namespace(namespace, None, manifest_changed=True)
 
     acl = _load_acl()
     acl.pop(namespace, None)
     _save_acl(acl)
 
     return json.dumps({"ok": True, "namespace": namespace})
+
+
+@update
+def set_publisher_limit(args: text) -> text:
+    """Controller-only: what one publisher may have, instead of the defaults (PUBLISHER_NAMESPACES_MAX namespaces it
+    created, PUBLISHER_BYTES_MAX bytes it wrote). Args (JSON): {"principal": str, "namespaces": int, "bytes": int}."""
+    err = _require_controller()
+    if err:
+        return err
+    params = json.loads(args)
+    principal = (params.get("principal") or "").strip()
+    namespaces, size = params.get("namespaces"), params.get("bytes")
+    if not principal or principal == ANONYMOUS_PRINCIPAL:
+        return json.dumps({"error": "principal is required"})
+    if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in (namespaces, size)):
+        return json.dumps({"error": "namespaces and bytes are whole numbers, 0 or more"})
+    limits = _load_json(_registry_file("_publisher_limits.json"), {})
+    limits[principal] = {"namespaces": namespaces, "bytes": size}
+    _save_json(_registry_file("_publisher_limits.json"), limits)
+    return json.dumps({"ok": True, "principal": principal, "namespaces": namespaces, "bytes": size})
 
 
 def _delegated_grant_error(namespace: str, principal: str) -> str | None:
@@ -1376,6 +1693,50 @@ def _move_file(src: str, dst: str) -> None:
 _active_uploads = {}
 
 
+def _uploads_file() -> str:
+    """When each chunked upload in progress started, by staging key: what _sweep_staging reads."""
+    return os.path.join(CHUNKS_DIR, "_uploads.json")
+
+
+def _drop_staging(key: str) -> None:
+    """Remove an upload's staged chunks and assembly, and forget it."""
+    _active_uploads.pop(key, None)
+    try:
+        names = os.listdir(CHUNKS_DIR)
+    except FileNotFoundError:
+        names = []
+    for name in names:
+        if name.startswith(key + "_"):
+            try:
+                os.remove(os.path.join(CHUNKS_DIR, name))
+            except FileNotFoundError:
+                pass
+    uploads = _load_json(_uploads_file(), {})
+    if uploads.pop(key, None) is not None:
+        _save_json(_uploads_file(), uploads)
+
+
+def _sweep_staging() -> None:
+    """Remove chunked uploads started more than a day ago and never finished, and staging no upload in progress
+    can use (an upgrade clears the uploads in progress, so their staging cannot be continued)."""
+    uploads = _load_json(_uploads_file(), {})
+    now = ic.time()
+    for key, record in list(uploads.items()):
+        if now - int(record.get("started", 0) or 0) > STAGING_MAX_AGE:
+            _drop_staging(key)
+    known = set(_load_json(_uploads_file(), {})) | set(_active_uploads)
+    try:
+        names = os.listdir(CHUNKS_DIR)
+    except FileNotFoundError:
+        return
+    for name in names:
+        if name != "_uploads.json" and name.split("_", 1)[0] not in known:
+            try:
+                os.remove(os.path.join(CHUNKS_DIR, name))
+            except (FileNotFoundError, IsADirectoryError):
+                pass
+
+
 @update
 def store_file_chunk(args: text) -> text:
     """Upload one chunk of a large file, assembling it incrementally.
@@ -1404,6 +1765,9 @@ def store_file_chunk(args: text) -> text:
     err = _write_target_error(namespace, path) or _require_publisher(namespace)
     if err:
         return err
+    if total_chunks < 1 or not 0 <= chunk_index < total_chunks:
+        return json.dumps({"error": f"chunk_index {chunk_index} is not one of the {total_chunks} chunks: "
+                                    f"number them 0 to {max(total_chunks, 1) - 1}"})
 
     try:
         data = base64.b64decode(data_b64)
@@ -1411,12 +1775,14 @@ def store_file_chunk(args: text) -> text:
         return json.dumps({"error": f"Invalid base64: {e}"})
 
     _ensure_dirs()
+    _sweep_staging()
     key = _staging_key(namespace, path)
     assembly = _assembly_path(namespace, path)
     st = _active_uploads.get(key)
 
     # (Re)start the streaming assembly on chunk 0, or if heap state was lost.
     if chunk_index == 0 or st is None:
+        _drop_staging(key)
         open(assembly, "wb").close()  # truncate any prior partial assembly
         st = {
             "next": 0,
@@ -1424,8 +1790,21 @@ def store_file_chunk(args: text) -> text:
             "content_type": content_type,
             "size": 0,
             "staged": set(),
+            "staged_bytes": 0,
         }
         _active_uploads[key] = st
+        uploads = _load_json(_uploads_file(), {})
+        uploads[key] = {"namespace": namespace, "path": path, "started": ic.time()}
+        _save_json(_uploads_file(), uploads)
+
+    if chunk_index > st["next"] + CHUNK_WINDOW:
+        return json.dumps({"error": f"chunk {chunk_index} is more than {CHUNK_WINDOW} ahead of chunk {st['next']}, "
+                                    "the next one expected: send the chunks in order"})
+    refused = _upload_refusal(namespace, path, st["size"] + st.get("staged_bytes", 0) + len(data),
+                              ic.caller().to_str())
+    if refused:
+        _drop_staging(key)
+        return refused
 
     st["total"] = total_chunks
 
@@ -1442,14 +1821,17 @@ def store_file_chunk(args: text) -> text:
             with open(assembly, "ab") as out:
                 out.write(buf)
             st["size"] += len(buf)
+            st["staged_bytes"] = st.get("staged_bytes", 0) - len(buf)
             os.remove(sfp)
             st["staged"].discard(st["next"])
             st["next"] += 1
     elif chunk_index > st["next"]:
         # Arrived early — stage on disk until the preceding chunks land.
-        with open(_chunk_file_path(namespace, path, chunk_index), "wb") as f:
-            f.write(data)
-        st["staged"].add(chunk_index)
+        if chunk_index not in st["staged"]:
+            with open(_chunk_file_path(namespace, path, chunk_index), "wb") as f:
+                f.write(data)
+            st["staged"].add(chunk_index)
+            st["staged_bytes"] = st.get("staged_bytes", 0) + len(data)
     # chunk_index < next => duplicate/replay; already assembled, ignore.
 
     return json.dumps({
@@ -1497,16 +1879,26 @@ def finalize_chunked_file(args: text) -> text:
         return json.dumps({"error": f"Assembly file missing for {namespace}/{path}"})
 
     caller_str = ic.caller().to_str()
+    refused = _namespace_limit_refusal(namespace, caller_str)
+    if not refused:
+        _index_namespace(namespace)
+        meta = _load_meta(namespace)
+        refused, keep = _make_room(namespace, path, meta, st["size"], caller_str)
+    if refused:
+        _drop_staging(key)
+        return refused
     _ensure_namespace_exists(namespace, caller_str)
-
-    meta = _load_meta(namespace)
     old_info = meta.get("files", {}).get(path)
 
-    _archive_current_version(namespace, path, meta)
+    if keep:
+        _archive_current_version(namespace, path, meta)
 
     fp = _file_path(namespace, path)
     os.makedirs(os.path.dirname(fp), exist_ok=True)
     _move_file(assembly, fp)  # move, not copy where possible — avoids re-reading
+    uploads = _load_json(_uploads_file(), {})
+    if uploads.pop(key, None) is not None:
+        _save_json(_uploads_file(), uploads)
 
     sha256 = (params.get("sha256") or "").strip().lower()
     total_size = st["size"]
@@ -1518,7 +1910,7 @@ def finalize_chunked_file(args: text) -> text:
     new_version = prev_version + 1
 
     history = (old_info.get("history", []) if old_info else [])[:]
-    if old_info:
+    if old_info and keep:
         history.append({
             "version": prev_version,
             "size": old_info.get("size", 0),
@@ -1526,6 +1918,7 @@ def finalize_chunked_file(args: text) -> text:
             "sha256_source": _sha256_source(old_info),
             "content_type": old_info.get("content_type", ""),
             "updated": old_info.get("updated", 0),
+            "by": _writer(old_info, namespace),
         })
 
     meta.setdefault("files", {})[path] = {
@@ -1536,9 +1929,12 @@ def finalize_chunked_file(args: text) -> text:
         "updated": now,
         "current_version": new_version,
         "history": history,
+        "by": caller_str,
     }
     _trim_old_versions(namespace, path, meta)
     _save_meta(namespace, meta)
+    _add_publisher_bytes({caller_str: total_size})
+    _record_namespace(namespace, meta, manifest_changed=path == "manifest.json")
 
     return json.dumps({
         "ok": True,
