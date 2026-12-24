@@ -68,7 +68,7 @@ is never resolved as latest. (Issue [#3](https://github.com/smart-social-contrac
 ### Controller or granter
 | Method | Args | Description |
 |---|---|---|
-| `grant_publish(args)` | `{namespace, principal}` | Grant upload access. A principal on the `_granters` ACL (a marketplace) may grant only `<kind>/<id>[/<sub>]/<version>` namespaces (`kind` ext, codex or assistant; semver version), and only to a principal that already publishes every namespace under `<kind>/<id>/` |
+| `grant_publish(args)` | `{namespace, principal}` | Grant upload access. A principal on the `_granters` ACL (a marketplace) may grant only `<kind>/<id>[/<sub>]/<version>` namespaces (`kind` ext, codex or assistant; semver version), and only to a principal that already publishes every namespace under `<kind>/<id>/` (for `ext` and `codex`, under `ext/<id>/` and `codex/<id>/` both: a codex is listed from either) |
 
 A controller makes a canister a granter with `grant_publish {"namespace": "_granters", "principal": "<canister id>"}`.
 

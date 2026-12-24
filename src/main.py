@@ -57,6 +57,8 @@ WILDCARD_NAMESPACE = "*"  # ACL key: publish on every namespace
 # version namespace at a time, under the rules in _delegated_grant_error.
 GRANTERS_NAMESPACE = "_granters"
 DELEGABLE_KINDS = ("ext", "codex", "assistant")
+# The kinds a package of one id may be published under and still be one package (``list_codices`` reads both).
+PACKAGE_KINDS = ("ext", "codex")
 # basilisk's CPython has no `re` (its import hook hands back an empty stub).
 _ALNUM = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
 
@@ -1201,11 +1203,14 @@ def _delegated_grant_error(namespace: str, principal: str) -> str | None:
         )
     if not principal or principal == ANONYMOUS_PRINCIPAL:
         return "principal is required"
-    root = f"{parts[0]}/{parts[1]}"
+    # A codex is listed from `ext/<id>` and from `codex/<id>` alike (list_codices), so the two are one package.
+    kinds = PACKAGE_KINDS if parts[0] in PACKAGE_KINDS else (parts[0],)
+    roots = [f"{kind}/{parts[1]}" for kind in kinds]
     acl = _load_acl()
     for existing in set(_load_namespaces()) | set(acl):
-        if (existing == root or existing.startswith(root + "/")) and principal not in acl.get(existing, []):
-            return f"'{root}' is already published by someone else"
+        for root in roots:
+            if (existing == root or existing.startswith(root + "/")) and principal not in acl.get(existing, []):
+                return f"'{root}' is already published by someone else"
     return None
 
 

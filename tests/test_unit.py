@@ -736,6 +736,21 @@ class TestDelegatedGrants(unittest.TestCase):
         self._as_granter({"codex/syntropia/membership/0.1.0": ["operator"]})
         self.assertIn("someone else", self._grant("codex/syntropia/2.0.0")["error"])
 
+    def test_a_codex_under_codex_and_the_same_id_under_ext_are_one_package(self):
+        self._as_granter({"codex/x/1.0.0": ["operator"]})
+        self.assertIn("'codex/x' is already published by someone else", self._grant("ext/x/9.0.0")["error"])
+        self.assertNotIn("ext/x/9.0.0", _load_acl())
+        self._as_granter({"ext/y/1.0.0": ["operator"]})
+        self.assertIn("'ext/y' is already published by someone else", self._grant("codex/y/9.0.0")["error"])
+
+    def test_the_publisher_of_a_codex_gets_its_next_version_under_either_kind(self):
+        self._as_granter({"codex/x/1.0.0": [self.DEV]})
+        self.assertTrue(self._grant("ext/x/2.0.0")["ok"])
+
+    def test_an_assistant_is_a_package_of_its_own_kind(self):
+        self._as_granter({"ext/helper/1.0.0": ["operator"]})
+        self.assertTrue(self._grant("assistant/helper/1.0.0")["ok"])
+
     def test_granter_grants_new_versions_to_the_existing_publisher(self):
         self._as_granter({"ext/voting/1.0.0": [self.DEV]})
         _save_namespaces({"ext/voting/1.0.0": {"namespace": "ext/voting/1.0.0", "created": 0,
