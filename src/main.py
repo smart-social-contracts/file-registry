@@ -862,8 +862,9 @@ def get_file(args: text) -> text:
         "content_b64": base64.b64encode(content).decode("ascii"),
         "content_type": file_info.get("content_type") or _guess_content_type(path),
         "size": len(content),
-        "sha256": file_info.get("sha256") or hashlib.sha256(content).hexdigest(),
-        "sha256_source": _sha256_source(file_info) if file_info.get("sha256") else SHA256_BY_REGISTRY,
+        # The hash kept when the file was written: a query cannot hash more than a few KB (5 B instructions).
+        "sha256": file_info.get("sha256", ""),
+        "sha256_source": _sha256_source(file_info),
     })
 
 
@@ -1298,13 +1299,15 @@ def get_file_at_version(args: text) -> text:
     version_info = next((h for h in history if h["version"] == version), None)
     if version_info:
         ct = version_info.get("content_type", ct)
+    # The hash kept when the version was written: a query cannot hash more than a few KB (5 B instructions).
+    kept = file_info if version == current_version else (version_info or {})
 
     return json.dumps({
         "content_b64": base64.b64encode(content).decode("ascii"),
         "content_type": ct,
         "size": len(content),
-        "sha256": hashlib.sha256(content).hexdigest(),
-        "sha256_source": SHA256_BY_REGISTRY,
+        "sha256": kept.get("sha256", ""),
+        "sha256_source": _sha256_source(kept),
         "version": version,
     })
 
@@ -1407,7 +1410,8 @@ def _package_digest(namespace: str) -> Tuple[str | None, str | None]:
     unhashed_size = sum(os.path.getsize(_file_path(namespace, p)) for p in unhashed)
     if unhashed_size > HASH_BYTES_PER_MESSAGE:
         raise _NotHashedYet(
-            f"the registry has no hash of its own for {len(unhashed)} files of {namespace}, {unhashed_size:,} bytes, "
+            f"the registry has no hash of its own for {len(unhashed)} file{'s' * (len(unhashed) != 1)} of {namespace}, "
+            f"{unhashed_size:,} bytes, "
             f"more than the {HASH_BYTES_PER_MESSAGE:,} it hashes in one message: upload them again, and it hashes "
             f"them as they arrive: {', '.join(unhashed)}")
     for p in unhashed:

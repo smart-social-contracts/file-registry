@@ -1,2 +1,4 @@
 ic-basilisk==0.14.2
 ic-basilisk-toolkit==0.5.3
+ic-python-db==0.12.0
+ic-python-logging==0.3.4

@@ -59,6 +59,18 @@ def test_every_action_and_tool_in_the_workflows_names_its_version():
             assert not line or line.startswith("-r ") or "==" in line, f"{req}: {line}"
 
 
+def test_the_build_installs_basilisk_and_what_its_toolkit_pulls_in_each_at_one_version():
+    pins = dict(line.split("==") for line in (ROOT / "requirements.txt").read_text().split())
+    assert set(pins) == {"ic-basilisk", "ic-basilisk-toolkit", "ic-python-db", "ic-python-logging"}
+
+
+def test_the_same_wasm_gives_the_same_wasm_gz():
+    """A gzip header records a file name and a time unless told not to (gzip -n)."""
+    gzips = [line.split("#")[0].split() for path in sorted(WORKFLOWS.glob("*.yml"))
+             for line in path.read_text().splitlines() if line.strip().startswith("gzip ")]
+    assert gzips and all(cmd[1].startswith("-") and "n" in cmd[1] for cmd in gzips), gzips
+
+
 def test_casals_is_cloned_at_a_tag_whose_commit_the_build_checks():
     step = steps_by_name("release.yml")["Pack release assets"]
     assert re.fullmatch(r"v\d+\.\d+\.\d+", step["env"]["CASALS_TAG"])

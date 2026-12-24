@@ -56,7 +56,7 @@ jobs:
           CASALS_TAG: v0.7.0
           CASALS_COMMIT: d1d45efedb08cb7df83bafeeb718b6c9d4c6954b
         run: |
-          gzip -kf .basilisk/ic_file_registry/ic_file_registry.wasm
+          gzip -nkf .basilisk/ic_file_registry/ic_file_registry.wasm  # -n: no name or time, the same wasm gives the same .gz
           cp .basilisk/ic_file_registry/ic_file_registry.wasm.gz ./file_registry.wasm.gz
           git clone --depth 1 --branch "$CASALS_TAG" https://github.com/smart-social-contracts/Casals /tmp/casals
           [ "$(git -C /tmp/casals rev-parse HEAD)" = "$CASALS_COMMIT" ] || { echo "::error::Casals $CASALS_TAG is not $CASALS_COMMIT"; exit 1; }

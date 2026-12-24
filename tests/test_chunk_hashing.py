@@ -199,6 +199,12 @@ class TestTheDigestTakesOnlyTheRegistrysHashes(ChunkCase):
             meta["files"][path].update(sha256=sha256, sha256_source=source)
         _save_meta(NS, meta)
 
+    def test_one_file_to_upload_again_is_named_as_one(self):
+        files = self.package([b"z" * 120, b"z" * 120])
+        self.stored_before(["frontend/big.js"])
+        with mock.patch.object(_mod, "HASH_BYTES_PER_MESSAGE", 200):
+            self.assertIn("no hash of its own for 1 file of", self.decide(NS, digest=digest_of(files))["error"])
+
     def test_a_file_stored_before_is_hashed_on_the_spot_and_its_stated_hash_never_used(self):
         files = self.package(PARTS)
         for source in ("uploader", None):
@@ -223,6 +229,38 @@ class TestTheDigestTakesOnlyTheRegistrysHashes(ChunkCase):
             self.chunk(1, 2, big[120:])
             self.assertTrue(self.finalize()["ok"])
             self.assertTrue(self.decide(NS, digest=digest_of(files)).get("ok"))
+
+
+class TestReadsGiveTheKeptHash(ChunkCase):
+    """get_file and get_file_at_version are queries, which cannot hash more than a few KB: they give the hash kept."""
+
+    def read_at(self, version):
+        return json.loads(_mod.get_file_at_version(json.dumps({"namespace": NS, "path": "frontend/one.js",
+                                                                "version": version})))
+
+    def test_every_version_is_read_with_the_hash_and_source_kept_for_it(self):
+        self.store(NS, "frontend/one.js", b"first")
+        self.store(NS, "frontend/one.js", b"second")
+        meta = _load_meta(NS)  # the first as a chunked upload from before the registry hashed chunks left it
+        meta["files"]["frontend/one.js"]["history"][0].update(sha256="stated", sha256_source="uploader")
+        _save_meta(NS, meta)
+        with mock.patch.object(_mod.hashlib, "sha256", side_effect=AssertionError("hashed in a query")):
+            first, second = self.read_at(1), self.read_at(2)
+            current = json.loads(_mod.get_file(json.dumps({"namespace": NS, "path": "frontend/one.js"})))
+        self.assertEqual((first["sha256"], first["sha256_source"]), ("stated", "uploader"))
+        self.assertEqual(base64.b64decode(first["content_b64"]), b"first")
+        kept = (hashlib.sha256(b"second").hexdigest(), "registry")
+        self.assertEqual((second["sha256"], second["sha256_source"]), kept)
+        self.assertEqual((current["sha256"], current["sha256_source"]), kept)
+
+    def test_a_file_kept_with_no_hash_is_read_with_none(self):
+        self.store(NS, "frontend/one.js", b"old")
+        meta = _load_meta(NS)
+        meta["files"]["frontend/one.js"].update(sha256="")
+        del meta["files"]["frontend/one.js"]["sha256_source"]
+        _save_meta(NS, meta)
+        current = json.loads(_mod.get_file(json.dumps({"namespace": NS, "path": "frontend/one.js"})))
+        self.assertEqual((current["sha256"], current["sha256_source"]), ("", "unknown"))
 
 
 if __name__ == "__main__":
