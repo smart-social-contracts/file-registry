@@ -5,39 +5,56 @@ on:
     tags:
       - "v*"
 
+permissions:
+  contents: read
+
+# The build has a read-only token; only the job that drafts the release may write, and it builds nothing: it
+# takes the files the build job made, as they are.
 jobs:
-  release:
+  build:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.10"
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: "20"
 
       - name: Install Python deps
         run: |
-          python3 -m pip install --upgrade pip
+          python3 -m pip install pip==26.1.1
           python3 -m pip install -r requirements.txt
 
-      - name: Build backend and frontend
-        run: make build
+      # basilisk builds on BASILISK_TEMPLATE_WASM when that file exists: a copy checked against the sha256 in
+      # scripts/basilisk_template.py, not the copy it would download itself.
+      - name: Pinned CPython template
+        run: echo "BASILISK_TEMPLATE_WASM=$(python3 scripts/basilisk_template.py)" >> "$GITHUB_ENV"
 
+      - name: Build backend and frontend
+        run: |
+          [ -f "$BASILISK_TEMPLATE_WASM" ] || { echo "::error::no pinned template: basilisk would fetch its own"; exit 1; }
+          make build
+
+      # The bundle tool of one Casals release, checked by its commit: the tag alone could be moved.
       - name: Pack release assets
+        env:
+          CASALS_TAG: v0.7.0
+          CASALS_COMMIT: d1d45efedb08cb7df83bafeeb718b6c9d4c6954b
         run: |
           gzip -kf .basilisk/ic_file_registry/ic_file_registry.wasm
           cp .basilisk/ic_file_registry/ic_file_registry.wasm.gz ./file_registry.wasm.gz
-          git clone --depth 1 https://github.com/smart-social-contracts/Casals /tmp/casals
+          git clone --depth 1 --branch "$CASALS_TAG" https://github.com/smart-social-contracts/Casals /tmp/casals
+          [ "$(git -C /tmp/casals rev-parse HEAD)" = "$CASALS_COMMIT" ] || { echo "::error::Casals $CASALS_TAG is not $CASALS_COMMIT"; exit 1; }
           (cd /tmp/casals && python3 -m casals_cli.bundle "$GITHUB_WORKSPACE/frontend/dist" \
             -o "$GITHUB_WORKSPACE/file_registry_frontend.tar.gz" \
             --manifest "$GITHUB_WORKSPACE/file_registry_frontend.manifest.json")
@@ -57,8 +74,29 @@ jobs:
           PY
           cat checksums.txt
 
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: release-files
+          if-no-files-found: error
+          path: |
+            file_registry.wasm.gz
+            file_registry_frontend.tar.gz
+            file_registry_frontend.manifest.json
+            checksums.txt
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: release-files
+
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ github.ref_name }}
           name: Release ${{ github.ref_name }}
@@ -66,6 +104,7 @@ jobs:
           # Stays a draft until the checksum file is signed with the release key
           # (smart-social-contracts/.github scripts/sign-release.sh).
           draft: true
+          fail_on_unmatched_files: true
           files: |
             file_registry.wasm.gz
             file_registry_frontend.tar.gz

@@ -1,1 +1,2 @@
-ic-basilisk-toolkit
+ic-basilisk==0.14.2
+ic-basilisk-toolkit==0.5.3
