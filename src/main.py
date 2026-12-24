@@ -352,6 +352,8 @@ PACKAGE_FILES_MAX, PACKAGE_BYTES_MAX = 100, 8_000_000
 OTHER_FILES_MAX, OTHER_BYTES_MAX = 2_000, 50_000_000
 PUBLISHER_NAMESPACES_MAX, PUBLISHER_BYTES_MAX = 200, 100_000_000
 CHUNK_WINDOW = 8  # how far ahead of the next expected chunk one may arrive; our uploaders send them in order
+# Chunked uploads one uploader may have in progress (not a controller): our widest uploader runs 8 in parallel.
+UPLOADS_IN_PROGRESS_MAX = 32
 STAGING_MAX_AGE = 24 * 3600 * 1_000_000_000  # ns: a chunked upload not finished in a day is removed
 INDEX_BATCH = 10  # namespaces indexed per timer tick after an upgrade
 
@@ -479,9 +481,16 @@ def _make_room(namespace: str, path: str, meta: dict, new_size: int, caller_str:
     return None, keep
 
 
+def _unfinished_bytes(caller_str: str, except_key: str = "") -> int:
+    """The bytes of ``caller_str``'s chunked uploads in progress, assembled and staged, but one."""
+    return sum(int(st.get("size", 0)) + int(st.get("staged_bytes", 0)) for key, st in _active_uploads.items()
+               if st.get("by") == caller_str and key != except_key)
+
+
 def _upload_refusal(namespace: str, path: str, size: int, caller_str: str) -> str | None:
     """While a chunked upload of ``path`` comes in: a JSON refusal when its ``size`` bytes so far are already more than
-    the namespace's current files or the uploader may take, else None (finalize_chunked_file checks it all)."""
+    the namespace's current files or the uploader may take, with what they have published and their other uploads in
+    progress, else None (finalize_chunked_file checks it all)."""
     if ic.is_controller(ic.caller()):
         return None
     _files_cap, bytes_cap, kind = _namespace_caps(namespace)
@@ -490,10 +499,12 @@ def _upload_refusal(namespace: str, path: str, size: int, caller_str: str) -> st
         return _limit_refusal(f"the current files of namespace {namespace}, {kind}, with this upload,", others + size,
                               bytes_cap, "bytes", "make the file smaller, or delete files it no longer needs")
     limit = _publisher_limit(caller_str)
-    if limit is not None and int(_publisher_bytes().get(caller_str, 0)) + size > limit[1]:
-        return _limit_refusal("the bytes you have published, with this upload,",
-                              int(_publisher_bytes().get(caller_str, 0)) + size, limit[1], "bytes",
-                              "delete files you no longer need, or ask the registry's operator for a higher limit")
+    if limit is not None:
+        held = int(_publisher_bytes().get(caller_str, 0)) + _unfinished_bytes(caller_str, _staging_key(namespace, path))
+        if held + size > limit[1]:
+            return _limit_refusal("the bytes you have published and are uploading, with this upload,", held + size,
+                                  limit[1], "bytes", "finish or abandon uploads in progress, delete files you no longer "
+                                                     "need, or ask the registry's operator for a higher limit")
     return None
 
 
@@ -1722,7 +1733,8 @@ def _sweep_staging() -> None:
     uploads = _load_json(_uploads_file(), {})
     now = ic.time()
     for key, record in list(uploads.items()):
-        if now - int(record.get("started", 0) or 0) > STAGING_MAX_AGE:
+        # One the heap no longer knows was cut short by an upgrade: it cannot be continued.
+        if now - int(record.get("started", 0) or 0) > STAGING_MAX_AGE or key not in _active_uploads:
             _drop_staging(key)
     known = set(_load_json(_uploads_file(), {})) | set(_active_uploads)
     try:
@@ -1782,6 +1794,11 @@ def store_file_chunk(args: text) -> text:
 
     # (Re)start the streaming assembly on chunk 0, or if heap state was lost.
     if chunk_index == 0 or st is None:
+        caller_str = ic.caller().to_str()
+        busy = sum(1 for k, other in _active_uploads.items() if other.get("by") == caller_str and k != key)
+        if busy >= UPLOADS_IN_PROGRESS_MAX and not ic.is_controller(ic.caller()):
+            return _limit_refusal("the uploads you have in progress", busy + 1, UPLOADS_IN_PROGRESS_MAX, "uploads",
+                                  "finish some first (an upload not finished in a day is removed)")
         _drop_staging(key)
         open(assembly, "wb").close()  # truncate any prior partial assembly
         st = {
@@ -1791,10 +1808,11 @@ def store_file_chunk(args: text) -> text:
             "size": 0,
             "staged": set(),
             "staged_bytes": 0,
+            "by": caller_str,
         }
         _active_uploads[key] = st
         uploads = _load_json(_uploads_file(), {})
-        uploads[key] = {"namespace": namespace, "path": path, "started": ic.time()}
+        uploads[key] = {"namespace": namespace, "path": path, "started": ic.time(), "by": caller_str}
         _save_json(_uploads_file(), uploads)
 
     if chunk_index > st["next"] + CHUNK_WINDOW:

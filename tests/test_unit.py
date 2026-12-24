@@ -1129,6 +1129,40 @@ class TestQuotas(unittest.TestCase):
         left = sorted(n for n in os.listdir(_mod.CHUNKS_DIR) if n != "_uploads.json")
         self.assertEqual(left, [_mod._staging_key("ext/b/1.0.0", "new") + "__assembly"])
 
+    def test_unfinished_uploads_count_against_their_publisher(self):
+        self._as(self.ME)
+        for n in range(3):
+            self.assertTrue(self._chunk("ext/a/1.0.0", f"f{n}", 0, 2, 900)["ok"])
+        refused = self._chunk("ext/b/1.0.0", "g", 0, 2, 900)["error"]
+        self.assertIn("the bytes you have published and are uploading, with this upload, would be 3,600 bytes", refused)
+        self.assertIn("finish or abandon uploads in progress", refused)
+        staged = sum(os.path.getsize(os.path.join(_mod.CHUNKS_DIR, n)) for n in os.listdir(_mod.CHUNKS_DIR)
+                     if n != "_uploads.json")
+        self.assertLessEqual(staged, _mod.PUBLISHER_BYTES_MAX)
+
+    def test_an_uploader_has_a_few_uploads_in_progress_at_once_even_on_every_namespace(self):
+        _save_acl({"*": [self.ME]})  # no byte limit, but the uploads in progress are counted
+        saved = _mod.UPLOADS_IN_PROGRESS_MAX
+        _mod.UPLOADS_IN_PROGRESS_MAX = 3
+        try:
+            self._as(self.ME)
+            for n in range(3):
+                self.assertTrue(self._chunk(f"ext/u{n}/1.0.0", "w", 0, 2, 10)["ok"])
+            refused = self._chunk("ext/u3/1.0.0", "w", 0, 2, 10)["error"]
+            self.assertIn("the uploads you have in progress would be 4 uploads; the limit is 3", refused)
+            self.assertTrue(self._chunk("ext/u0/1.0.0", "w", 1, 2, 10)["ok"])  # one in progress goes on
+            _mock_ic.set_controller(True)
+            self.assertTrue(self._chunk("ext/u3/1.0.0", "w", 0, 2, 10)["ok"])
+        finally:
+            _mod.UPLOADS_IN_PROGRESS_MAX = saved
+
+    def test_an_upload_an_upgrade_cut_short_no_longer_counts(self):
+        self._as(self.ME)
+        self.assertTrue(self._chunk("ext/a/1.0.0", "cut", 0, 2, 10)["ok"])
+        _mod._active_uploads.clear()  # as an upgrade leaves it
+        self.assertTrue(self._chunk("ext/b/1.0.0", "next", 0, 2, 10)["ok"])
+        self.assertEqual(list(_mod._load_json(_mod._uploads_file(), {}).values())[0]["path"], "next")
+
     def test_a_chunked_file_is_counted_and_capped_when_it_is_finished(self):
         self._as(self.ME)
         self.assertTrue(self._chunk("ext/a/1.0.0", "w", 0, 2, 300)["ok"])
