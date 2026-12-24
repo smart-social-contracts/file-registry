@@ -287,7 +287,7 @@
           <span class="btn-primary btn-sm">Choose files</span>
           <input type="file" multiple class="hidden" on:change={handleFileUpload} />
         </label>
-        <p class="text-xs text-primary-400 mt-3">Files &gt; 500 KB are uploaded in chunks automatically.</p>
+        <p class="text-xs text-primary-400 mt-3">Files over 256 KiB are uploaded in chunks automatically.</p>
       {/if}
     </div>
   {/if}

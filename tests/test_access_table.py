@@ -213,14 +213,15 @@ def _populate():
 
 
 def _snapshot(root):
-    """Everything the registry keeps: its files and the uploads in progress."""
+    """Everything the registry keeps: its files and the uploads in progress, with the hash of each so far."""
     files = {}
     for folder, _dirs, names in os.walk(root):
         for name in names:
             path = os.path.join(folder, name)
             with open(path, "rb") as f:
                 files[os.path.relpath(path, root)] = hashlib.sha256(f.read()).hexdigest()
-    uploads = {k: {**v, "staged": sorted(v["staged"])} for k, v in main._active_uploads.items()}
+    uploads = {k: {**v, "staged": sorted(v["staged"]), "hash": v["hash"].hexdigest()}
+               for k, v in main._active_uploads.items()}
     return files, json.dumps(uploads, sort_keys=True)
 
 

@@ -28,7 +28,9 @@ import subprocess
 import sys
 import tempfile
 
-CHUNK_SIZE = 500_000  # 500 KB per chunk (safe below 2 MB message limit)
+# What the registry hashes in one message (HASH_BYTES_PER_MESSAGE in src/main.py): the most store_file takes, and the
+# most one chunk holds.
+CHUNK_SIZE = 256 * 1024
 
 
 def icp_call(canister: str, method: str, arg: str, network: str = "local") -> str:
@@ -107,10 +109,12 @@ def upload_single(canister_id: str, namespace: str, path: str,
                 return False
             print(f"  chunk {i + 1}/{num_chunks} OK")
 
-        # Finalize
+        # Finalize; one that still has staged chunks to append says "again": it appends a few a message.
         payload = json.dumps({"namespace": namespace, "path": path})
-        raw = icp_call(canister_id, "finalize_chunked_file", payload, network)
-        result = json.loads(raw)
+        result = {"again": True}
+        while result.get("again"):
+            raw = icp_call(canister_id, "finalize_chunked_file", payload, network)
+            result = json.loads(raw)
         if "error" in result:
             print(f"  finalize FAILED: {result['error']}")
             return False

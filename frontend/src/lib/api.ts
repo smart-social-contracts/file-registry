@@ -175,6 +175,10 @@ export async function storeFile(
   return _parse(raw);
 }
 
+// What the registry hashes in one message (HASH_BYTES_PER_MESSAGE in src/main.py): the most store_file takes, and the
+// most one chunk holds.
+const HASH_BYTES_PER_MESSAGE = 256 * 1024;
+
 export async function storeFileChunked(
   namespace: string,
   path: string,
@@ -182,7 +186,7 @@ export async function storeFileChunked(
   contentType: string,
   onProgress?: (current: number, total: number) => void,
 ) {
-  const CHUNK = 500_000;
+  const CHUNK = HASH_BYTES_PER_MESSAGE;
   const total = Math.ceil(fileBytes.byteLength / CHUNK);
   for (let i = 0; i < total; i++) {
     const slice = fileBytes.slice(i * CHUNK, (i + 1) * CHUNK);
@@ -200,8 +204,11 @@ export async function storeFileChunked(
     _parse(raw);
     onProgress?.(i + 1, total);
   }
-  const raw = await _actor(true).finalize_chunked_file(JSON.stringify({ namespace, path }));
-  return _parse(raw);
+  // A finalize that still has staged chunks to append says "again": it appends a few a message.
+  for (;;) {
+    const raw = await _actor(true).finalize_chunked_file(JSON.stringify({ namespace, path }));
+    if (!JSON.parse(raw)?.again) return _parse(raw);
+  }
 }
 
 export async function uploadFile(
@@ -211,7 +218,7 @@ export async function uploadFile(
   contentType: string,
   onProgress?: (current: number, total: number) => void,
 ) {
-  if (fileBytes.byteLength > 500_000) {
+  if (fileBytes.byteLength > HASH_BYTES_PER_MESSAGE) {
     return storeFileChunked(namespace, path, fileBytes, contentType, onProgress);
   }
   return storeFile(namespace, path, fileBytes, contentType);

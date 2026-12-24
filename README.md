@@ -11,7 +11,8 @@ Stores arbitrary files (extensions, WASMs, codex scripts, frontend assets) index
 - **HTTP serving with CORS** — browser `fetch()` / `<script src>` directly from the canister URL
 - **Inter-canister Candid API** — realm backends fetch Python/WASM via `get_file` without HTTP outcalls
 - **Per-namespace publisher ACL** — grant upload access per namespace without exposing full controller access
-- **Chunked upload** — files > 500 KB are automatically split and reassembled (handles WASMs up to ~400 MB)
+- **Chunked upload** — files over 256 KiB are split into chunks of at most 256 KiB, hashed by the registry as they
+  arrive and reassembled
 - **Internet Identity frontend** — browse, upload, manage via browser with II login
 
 Built with [basilisk](https://github.com/smart-social-contracts/basilisk) — Python on the IC.
@@ -60,9 +61,9 @@ is never resolved as latest. (Issue [#3](https://github.com/smart-social-contrac
 ### Authenticated updates (publisher or controller)
 | Method | Args | Description |
 |---|---|---|
-| `store_file(args)` | `{namespace, path, content_b64, content_type?}` | Upload file (≤ 500 KB) |
-| `store_file_chunk(args)` | `{namespace, path, chunk_index, total_chunks, data_b64}` | Upload one chunk |
-| `finalize_chunked_file(args)` | `{namespace, path}` | Assemble chunks into file |
+| `store_file(args)` | `{namespace, path, content_b64, content_type?}` | Upload a file of at most 256 KiB (262,144 bytes) |
+| `store_file_chunk(args)` | `{namespace, path, chunk_index, total_chunks, data_b64}` | Upload one chunk of at most 256 KiB; chunk 0 starts the upload |
+| `finalize_chunked_file(args)` | `{namespace, path, sha256?}` | Store the assembled file with the registry's sha256; a stated `sha256` must be the same. A reply with `again: true` asks to call it again |
 | `delete_file(args)` | `{namespace, path}` | Delete a file |
 
 ### Controller or granter
@@ -88,10 +89,18 @@ A controller makes a canister a granter with `grant_publish {"namespace": "_gran
 ## Hashes and approvals
 
 Every file record carries a `sha256` and a `sha256_source`. `"registry"` means the registry computed the hash from the
-bytes it stored (`store_file`). `"uploader"` means the registry kept the hash a chunked upload stated in
-`finalize_chunked_file`, without checking it: hashing a large file exceeds one message's instruction limit. Records
-written before the field existed say `"unknown"`. A client that needs a hash it can trust computes it over the bytes
-it reads.
+bytes it received: whole in `store_file`, and a chunk at a time as a chunked upload's chunks are appended, in order.
+`finalize_chunked_file` refuses a file whose stated `sha256` is not the registry's, and stores nothing. `"uploader"`
+marks a chunked file stored before the registry hashed chunks: it kept the hash the upload stated, without checking
+it. Records written before the field existed say `"unknown"`. A client that needs a hash it can trust computes it over
+the bytes it reads.
+
+The registry's SHA-256 runs in pure Python in the canister (basilisk 0.14.2's template has no C `hashlib`), at about
+85,000 instructions a byte: one message hashes at most 256 KiB (`HASH_BYTES_PER_MESSAGE`). So `store_file` takes a file
+of at most that, a chunk holds at most that, and a refusal says the size that fits. A chunk that comes early waits
+staged and is hashed when it is appended; one message appends at most 256 KiB, and the next `store_file_chunk` or
+`finalize_chunked_file` call appends the rest (`finalize_chunked_file` answers `again: true` until it has). An upgrade
+in the middle of an upload means starting again from chunk 0.
 
 `set_namespace_approval` records a decision for every file of a namespace at its current version and hash. Any write
 or delete of a file in the namespace, and `delete_namespace`, marks the record `ended`, even a write of the same bytes
@@ -102,9 +111,9 @@ approval recorded before versions were kept counts as not approved.
 An approval also names the **package digest** of the files a realm installs from the namespace (realms-gos
 `docs/architecture/trust-and-registry.md`, "The package digest"): of an extension its `manifest.json`,
 `backend/entry.py` when the manifest sets `backend`, and every `frontend/**` file; of a codex (`"kind": "codex"`) its
-`manifest.json` and `backend/hooks.py`. The registry computes it over the bytes it holds, never from a stated hash, in
-the same message that stores the record, and `get_namespace_approval` returns it as `digest`; a realm installs only a
-package whose digest that is.
+`manifest.json` and `backend/hooks.py`. The registry computes it, in the same message that stores the record, from the
+SHA-256 it computed of each file's bytes as they arrived, never from a stated hash, and `get_namespace_approval`
+returns it as `digest`; a realm installs only a package whose digest that is.
 
 - An approver that is not a controller must name the `digest` the reviewer saw. The registry refuses one that is not
   the digest of the files it holds: "the files changed since the review: reviewed sha256:…, now sha256:…".
@@ -113,6 +122,9 @@ package whose digest that is.
 - A namespace that holds no `manifest.json`, more than 100 files a realm would install or more than 8,000,000 of their
   bytes (a realm's limits for one install) has no digest: an approver's approval of it is refused, a controller's keeps
   `digest: ""`.
+- A file the registry has no hash of its own for (`sha256_source` `"uploader"` or `"unknown"`) is hashed when the
+  approval is recorded, while such files come to at most 256 KiB. Past that the approval is refused, from anyone, with
+  the files to upload again: uploaded again, they are hashed as they arrive. A rejection is recorded either way.
 - An approval recorded before the digest was kept answers `digest: ""`, and realms no longer install from it: the
   namespace needs a new review.
 
@@ -239,9 +251,8 @@ counted in the background, ten at a time.
 
 | Limit | Value |
 |---|---|
-| Per-file max (single call) | 500 KB |
-| Per-file max (chunked) | ~400 MB (practical) |
-| Per-file hard limit (stable memory) | 2 MB per chunk |
-| Total storage | 50 MB default (soft limit, adjustable) |
+| Per-file max (single call, `store_file`) | 256 KiB (262,144 bytes): what one message hashes |
+| Per chunk (`store_file_chunk`) | 256 KiB (262,144 bytes) |
+| Per namespace | a package 100 files / 8 MB, any other 2,000 files / 50 MB (see Quotas) |
 
-Files > 500 KB are automatically uploaded in chunks by `scripts/upload_file.py` and the frontend.
+Files over 256 KiB are uploaded in chunks of 256 KiB by `scripts/upload_file.py` and the frontend.

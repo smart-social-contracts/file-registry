@@ -320,14 +320,54 @@ def _delete_all_versions(namespace: str, path: str):
         pass
 
 
-# Who computed a file's sha256: the registry, from the bytes it stored, or the uploader of a chunked file, whose
-# stated hash the registry keeps without checking it. Records written before this was kept say "unknown".
+# Who computed a file's sha256: the registry, from the bytes it received, or (a chunked file stored before the registry
+# hashed chunks as they arrive) the uploader, whose stated hash was kept without checking it. Records written before
+# this was kept say "unknown".
 SHA256_BY_REGISTRY = "registry"
 SHA256_BY_UPLOADER = "uploader"
+
+# What one message hashes at most. The registry's SHA-256 is the one basilisk 0.14.2 gives a canister, in pure Python
+# (its CPython template has no C hashlib): about 85,000 instructions a byte, so 256 KiB takes about 22 B of the 40 B
+# one update may use, with room for the rest of the message. So store_file takes a file of at most this, a chunk is
+# at most this, and the registry hashes a chunked file a chunk at a time as it arrives (store_file_chunk).
+HASH_BYTES_PER_MESSAGE = 256 * 1024
+# What the hash is fed at a time: the pure-Python update copies what it holds once per 64-byte block.
+_HASH_PIECE = 4096
 
 
 def _sha256_source(info: dict) -> str:
     return info.get("sha256_source") or "unknown"
+
+
+def _hash_feed(h, data: bytes) -> None:
+    for i in range(0, len(data), _HASH_PIECE):
+        h.update(data[i:i + _HASH_PIECE])
+
+
+def _sha256_hex(data: bytes) -> str:
+    h = hashlib.sha256()
+    _hash_feed(h, data)
+    return h.hexdigest()
+
+
+def _registry_sha256(info: dict) -> str:
+    """The sha256 the registry computed of a file or kept copy, or "" when it has none of its own."""
+    kept = str(info.get("sha256") or "")
+    computed = _sha256_source(info) == SHA256_BY_REGISTRY
+    return kept if computed and len(kept) == 64 and all(c in "0123456789abcdef" for c in kept) else ""
+
+
+def _too_large_to_hash(what: str, size: int, how: str):
+    """A refusal for data of ``size`` bytes when that is more than one message hashes; else None."""
+    if size <= HASH_BYTES_PER_MESSAGE:
+        return None
+    return json.dumps({"error": f"{what} of {size:,} bytes is more than the {HASH_BYTES_PER_MESSAGE:,} bytes the "
+                                f"registry hashes in one message: {how}"})
+
+
+def _b64_size(data_b64: str) -> int:
+    """The bytes base64 text decodes to, as near as its length tells, before it is decoded."""
+    return len(data_b64) // 4 * 3 - data_b64[-2:].count("=")
 
 
 def _guess_content_type(path: str) -> str:
@@ -1305,12 +1345,17 @@ def get_namespace_approval_icc(namespace: text) -> text:
 # ---------------------------------------------------------------------------
 #
 # What a realm's install computes over the files it takes from a package namespace (realms-gos
-# docs/architecture/trust-and-registry.md, "The package digest"), computed here over the bytes the registry holds: a
-# hash an uploader stated is never used. tests/fixtures/package-digest-vectors.json is the same file in realms-gos and
+# docs/architecture/trust-and-registry.md, "The package digest"), computed here from the SHA-256 the registry computed
+# of each file's bytes as they arrived (or, for a file stored before that, of the bytes it holds): a hash an uploader
+# stated is never used. tests/fixtures/package-digest-vectors.json is the same file in realms-gos and
 # here, with the digests of four packages that both compute.
 
 PACKAGE_DIGEST_HEADER = "realms-gos/package-digest 1\n"
-_HASH_BLOCK = 1 << 20
+_READ_BLOCK = 1 << 16
+
+
+class _NotHashedYet(Exception):
+    """A package whose files the registry has no hash of its own for, more than one message hashes."""
 
 
 def _package_takes(path: str, manifest: dict) -> bool:
@@ -1327,7 +1372,12 @@ def _package_takes(path: str, manifest: dict) -> bool:
 def _package_digest(namespace: str) -> Tuple[str | None, str | None]:
     """``(digest, None)``: ``sha256:`` and the SHA-256 of the text a realm hashes, ``PACKAGE_DIGEST_HEADER`` then a
     line per file it takes, its path, a tab and the hex SHA-256 of the bytes held, in the order of the paths' UTF-8
-    bytes. ``(None, why)`` for a namespace that is no package a realm would install."""
+    bytes. ``(None, why)`` for a namespace that is no package a realm would install.
+
+    A file's SHA-256 is the one the registry computed as the file arrived (_registry_sha256), never one an uploader
+    stated. A file it has none of its own for (stored before chunks were hashed as they arrive) is hashed now, while
+    such files come to at most HASH_BYTES_PER_MESSAGE bytes; past that, _NotHashedYet names the files to upload
+    again."""
     files = _load_meta(namespace).get("files", {})
     if "manifest.json" not in files:
         return None, f"{namespace} holds no manifest.json, so no package"
@@ -1352,22 +1402,36 @@ def _package_digest(namespace: str) -> Tuple[str | None, str | None]:
     if size > PACKAGE_BYTES_MAX:
         return None, (f"{namespace} holds {size} bytes a realm would install, more than the {PACKAGE_BYTES_MAX} it "
                       "takes in one install")
-    lines = []
-    for p in taken:
+    hashes = {p: _registry_sha256(files[p]) for p in taken}
+    unhashed = [p for p in taken if not hashes[p]]
+    unhashed_size = sum(os.path.getsize(_file_path(namespace, p)) for p in unhashed)
+    if unhashed_size > HASH_BYTES_PER_MESSAGE:
+        raise _NotHashedYet(
+            f"the registry has no hash of its own for {len(unhashed)} files of {namespace}, {unhashed_size:,} bytes, "
+            f"more than the {HASH_BYTES_PER_MESSAGE:,} it hashes in one message: upload them again, and it hashes "
+            f"them as they arrive: {', '.join(unhashed)}")
+    for p in unhashed:
         h = hashlib.sha256()
         with open(_file_path(namespace, p), "rb") as f:
-            for block in iter(lambda: f.read(_HASH_BLOCK), b""):
-                h.update(block)
-        lines.append(f"{p}\t{h.hexdigest()}\n")
-    return "sha256:" + hashlib.sha256((PACKAGE_DIGEST_HEADER + "".join(lines)).encode("utf-8")).hexdigest(), None
+            for block in iter(lambda: f.read(_READ_BLOCK), b""):
+                _hash_feed(h, block)
+        hashes[p] = h.hexdigest()
+    lines = "".join(f"{p}\t{hashes[p]}\n" for p in taken)
+    return "sha256:" + hashlib.sha256((PACKAGE_DIGEST_HEADER + lines).encode("utf-8")).hexdigest(), None
 
 
 def _approval_digest_error(namespace: str, status: str, named: str, by_controller: bool):
     """``(digest, error)`` for a decision on ``namespace``: the digest the record keeps (the namespace's, computed now;
     None for a namespace that is no package), or why the decision is refused. An approval from an approver that is not
     a controller names the digest the reviewer saw (``named``); a controller may leave it out. A digest that is named
-    must be the namespace's."""
-    computed, why = _package_digest(namespace)
+    must be the namespace's. A package the registry cannot hash in this message (_NotHashedYet) takes a rejection
+    only."""
+    try:
+        computed, why = _package_digest(namespace)
+    except _NotHashedYet as later:
+        if status != "approved":
+            return None, None
+        return None, str(later)
     if named and not (named.startswith("sha256:") and len(named) == 71
                       and all(ch in "0123456789abcdef" for ch in named[7:])):
         return None, "digest must be sha256: and 64 lowercase hex digits"
@@ -1389,7 +1453,8 @@ def _approval_digest_error(namespace: str, status: str, named: str, by_controlle
 
 @update
 def store_file(args: text) -> text:
-    """Store a file. Caller must be a controller or namespace publisher.
+    """Store a file of at most HASH_BYTES_PER_MESSAGE bytes, hashed by the registry. Caller must be a controller or
+    namespace publisher. A larger file goes in chunks (store_file_chunk).
 
     Args (JSON): {
         "namespace": str,
@@ -1407,11 +1472,18 @@ def store_file(args: text) -> text:
     err = _write_target_error(namespace, path) or _require_publisher(namespace)
     if err:
         return err
+    how = "send it in chunks of at most that many bytes (store_file_chunk and finalize_chunked_file)"
+    too_large = _too_large_to_hash("a file", _b64_size(content_b64), how)  # before it is decoded
+    if too_large:
+        return too_large
 
     try:
         content = base64.b64decode(content_b64)
     except Exception as e:
         return json.dumps({"error": f"Invalid base64: {e}"})
+    too_large = _too_large_to_hash("a file", len(content), how)
+    if too_large:
+        return too_large
 
     caller_str = ic.caller().to_str()
     refused = _namespace_limit_refusal(namespace, caller_str)
@@ -1433,7 +1505,7 @@ def store_file(args: text) -> text:
     with open(fp, "wb") as f:
         f.write(content)
 
-    sha256 = hashlib.sha256(content).hexdigest()
+    sha256 = _sha256_hex(content)
     now = ic.time()
     prev_version = old_info.get("current_version", 0) if old_info else 0
     new_version = prev_version + 1
@@ -1768,7 +1840,7 @@ def revoke_publish(args: text) -> text:
 
 
 # ---------------------------------------------------------------------------
-# Chunked upload — for files > 1 MB (e.g. WASMs)
+# Chunked upload — for files larger than store_file takes
 # ---------------------------------------------------------------------------
 
 def _staging_key(namespace: str, path: str) -> str:
@@ -1811,16 +1883,39 @@ def _move_file(src: str, dst: str) -> None:
 # finalize message. The heap is cleared only on upgrade; if that happens
 # mid-upload, the client re-uploads from chunk 0 (which resets the state below).
 #
-# NOTE: for a chunked upload the registry does NOT compute a SHA-256 over the
-# content: hashing ~1 MB in one message exceeds the IC's single-message
-# instruction limit under WASI CPython. The sha256 it keeps is the one the
-# uploader states, unchecked, and replies mark it with sha256_source "uploader".
-# A consumer that needs a hash it can trust computes it over the bytes it read
-# (Casals checks the installed WASM's `module_hash`; a realm hashes the code it
-# fetched). An approval does not rest on that hash: any write or delete of a
-# file in the namespace, and deleting the namespace, marks its approval record
-# ended, and only a new set_namespace_approval gives it back.
+# The assembly and its SHA-256 go forward together, with the bytes of the next chunk, in order (_append_chunk): a
+# chunk that came early waits staged on disk and is hashed only when it is appended, and a chunk sent again changes
+# nothing. Hashing a chunk costs about 85,000 instructions a byte (see HASH_BYTES_PER_MESSAGE), so one message
+# appends at most HASH_BYTES_PER_MESSAGE bytes; staged chunks past that wait for the next call, store_file_chunk or
+# finalize_chunked_file, which carries on (_fold_staged). finalize_chunked_file keeps the registry's sha256, with
+# sha256_source "registry", and refuses the file when the uploader states another.
 _active_uploads = {}
+
+
+def _append_chunk(assembly: str, st: dict, data: bytes) -> None:
+    """Append the next chunk to the assembly and to its hash."""
+    with open(assembly, "ab") as out:
+        out.write(data)
+    _hash_feed(st["hash"], data)
+    st["size"] += len(data)
+    st["next"] += 1
+
+
+def _fold_staged(namespace: str, path: str, st: dict, budget: int) -> None:
+    """Append the staged chunks that now come next, while the bytes appended stay within ``budget``; the others stay
+    staged for the next call."""
+    assembly = _assembly_path(namespace, path)
+    while st["next"] in st["staged"]:
+        staged = _chunk_file_path(namespace, path, st["next"])
+        if os.path.getsize(staged) > budget:
+            return
+        with open(staged, "rb") as f:
+            data = f.read()
+        st["staged"].discard(st["next"])
+        st["staged_bytes"] = st.get("staged_bytes", 0) - len(data)
+        _append_chunk(assembly, st, data)
+        os.remove(staged)
+        budget -= len(data)
 
 
 def _uploads_file() -> str:
@@ -1870,11 +1965,12 @@ def _sweep_staging() -> None:
 
 @update
 def store_file_chunk(args: text) -> text:
-    """Upload one chunk of a large file, assembling it incrementally.
+    """Upload one chunk of a large file, assembling and hashing it incrementally.
 
     Chunks are expected in order (0, 1, 2, …); out-of-order chunks are staged on
-    disk and folded in once the gap is filled. The assembled file advances with
-    each in-order chunk, so finalize stays a cheap metadata-only operation.
+    disk and folded in once the gap is filled, at most HASH_BYTES_PER_MESSAGE bytes
+    a message (see the note above _active_uploads). A chunk is at most
+    HASH_BYTES_PER_MESSAGE bytes. Chunk 0 starts the upload again.
 
     Args (JSON): {
         "namespace": str,
@@ -1899,11 +1995,18 @@ def store_file_chunk(args: text) -> text:
     if total_chunks < 1 or not 0 <= chunk_index < total_chunks:
         return json.dumps({"error": f"chunk_index {chunk_index} is not one of the {total_chunks} chunks: "
                                     f"number them 0 to {max(total_chunks, 1) - 1}"})
+    how = "send the file in chunks of at most that many bytes"
+    too_large = _too_large_to_hash(f"chunk {chunk_index}", _b64_size(data_b64), how)  # before it is decoded
+    if too_large:
+        return too_large
 
     try:
         data = base64.b64decode(data_b64)
     except Exception as e:
         return json.dumps({"error": f"Invalid base64: {e}"})
+    too_large = _too_large_to_hash(f"chunk {chunk_index}", len(data), how)
+    if too_large:
+        return too_large
 
     _ensure_dirs()
     _sweep_staging()
@@ -1928,6 +2031,7 @@ def store_file_chunk(args: text) -> text:
             "staged": set(),
             "staged_bytes": 0,
             "by": caller_str,
+            "hash": hashlib.sha256(),  # of the assembly so far
         }
         _active_uploads[key] = st
         uploads = _load_json(_uploads_file(), {})
@@ -1945,23 +2049,10 @@ def store_file_chunk(args: text) -> text:
 
     st["total"] = total_chunks
 
+    budget = HASH_BYTES_PER_MESSAGE
     if chunk_index == st["next"]:
-        with open(assembly, "ab") as out:
-            out.write(data)
-        st["size"] += len(data)
-        st["next"] += 1
-        # Fold in any contiguous out-of-order chunks staged earlier.
-        while st["next"] in st["staged"]:
-            sfp = _chunk_file_path(namespace, path, st["next"])
-            with open(sfp, "rb") as cf:
-                buf = cf.read()
-            with open(assembly, "ab") as out:
-                out.write(buf)
-            st["size"] += len(buf)
-            st["staged_bytes"] = st.get("staged_bytes", 0) - len(buf)
-            os.remove(sfp)
-            st["staged"].discard(st["next"])
-            st["next"] += 1
+        _append_chunk(assembly, st, data)
+        budget -= len(data)
     elif chunk_index > st["next"]:
         # Arrived early — stage on disk until the preceding chunks land.
         if chunk_index not in st["staged"]:
@@ -1970,6 +2061,8 @@ def store_file_chunk(args: text) -> text:
             st["staged"].add(chunk_index)
             st["staged_bytes"] = st.get("staged_bytes", 0) + len(data)
     # chunk_index < next => duplicate/replay; already assembled, ignore.
+    # Staged chunks that now come next, as far as this message may hash.
+    _fold_staged(namespace, path, st, budget)
 
     return json.dumps({
         "ok": True,
@@ -1983,10 +2076,11 @@ def store_file_chunk(args: text) -> text:
 def finalize_chunked_file(args: text) -> text:
     """Finalize a streamed upload: promote the assembled file and record metadata.
 
-    The file was assembled incrementally by store_file_chunk, so this is a cheap
-    metadata operation (no full-file copy or hashing). The optional `sha256` is
-    stored as supplied by the uploader, marked sha256_source "uploader" (see the
-    note above store_file_chunk).
+    The file was assembled and hashed incrementally by store_file_chunk, so this
+    is a cheap metadata operation, after appending the staged chunks still to come
+    (at most HASH_BYTES_PER_MESSAGE bytes; a reply with "again": true asks to call
+    it again). It keeps the registry's sha256, marked sha256_source "registry". An
+    optional `sha256` the uploader states must be the same, or nothing is stored.
 
     Args (JSON): {"namespace": str, "path": str, "sha256": str (optional)}
     """
@@ -2005,7 +2099,14 @@ def finalize_chunked_file(args: text) -> text:
             "error": f"No active upload for {namespace}/{path} "
                      f"(state lost — re-upload from chunk 0)"
         })
+    _fold_staged(namespace, path, st, HASH_BYTES_PER_MESSAGE)
     if st["next"] != st["total"]:
+        if st["next"] in st["staged"]:
+            return json.dumps({
+                "error": f"Not finished yet: assembled {st['next']} of {st['total']} chunks; the others are here, "
+                         "and finalize_chunked_file appends them a few at a time: call it again",
+                "again": True, "uploaded": st["next"], "total_chunks": st["total"],
+            })
         return json.dumps({
             "error": f"Incomplete upload: assembled {st['next']} of {st['total']} chunks"
         })
@@ -2014,6 +2115,13 @@ def finalize_chunked_file(args: text) -> text:
     if not os.path.exists(assembly):
         _active_uploads.pop(key, None)
         return json.dumps({"error": f"Assembly file missing for {namespace}/{path}"})
+
+    sha256 = st["hash"].hexdigest()
+    stated = str(params.get("sha256") or "").strip().lower()
+    if stated and stated != sha256:
+        _drop_staging(key)
+        return json.dumps({"error": f"{namespace}/{path}: the sha256 of the {st['size']:,} bytes the registry received "
+                                    f"is {sha256}, not the {stated} stated; nothing was stored: upload the file again"})
 
     caller_str = ic.caller().to_str()
     refused = _namespace_limit_refusal(namespace, caller_str)
@@ -2037,7 +2145,6 @@ def finalize_chunked_file(args: text) -> text:
     if uploads.pop(key, None) is not None:
         _save_json(_uploads_file(), uploads)
 
-    sha256 = (params.get("sha256") or "").strip().lower()
     total_size = st["size"]
     content_type = st["content_type"] or _guess_content_type(path)
     _active_uploads.pop(key, None)
@@ -2062,7 +2169,7 @@ def finalize_chunked_file(args: text) -> text:
         "size": total_size,
         "content_type": content_type,
         "sha256": sha256,
-        "sha256_source": SHA256_BY_UPLOADER,
+        "sha256_source": SHA256_BY_REGISTRY,
         "updated": now,
         "current_version": new_version,
         "history": history,
@@ -2079,7 +2186,7 @@ def finalize_chunked_file(args: text) -> text:
         "path": path,
         "size": total_size,
         "sha256": sha256,
-        "sha256_source": SHA256_BY_UPLOADER,
+        "sha256_source": SHA256_BY_REGISTRY,
         "version": new_version,
     })
 

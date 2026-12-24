@@ -508,9 +508,18 @@ class TestApprovalEndsWithAWrite(unittest.TestCase):
             "namespace": self.NS, "path": "entry.py", "sha256": stated_sha256,
         })))
 
-    def test_a_chunked_upload_stating_the_approved_hash_ends_the_approval(self):
-        reply = self._chunked(b"print('replaced')\n", hashlib.sha256(self.APPROVED).hexdigest())
-        self.assertTrue(reply["ok"])
+    def test_a_chunked_upload_stating_a_hash_its_bytes_do_not_have_stores_nothing(self):
+        replaced, stated = b"print('replaced')\n", hashlib.sha256(self.APPROVED).hexdigest()
+        reply = self._chunked(replaced, stated)
+        self.assertIn(f"is {hashlib.sha256(replaced).hexdigest()}, not the {stated} stated; nothing was stored",
+                      reply["error"])
+        got = json.loads(_mod.get_file(json.dumps({"namespace": self.NS, "path": "entry.py"})))
+        self.assertEqual(base64.b64decode(got["content_b64"]), self.APPROVED)
+        self.assertTrue(self._approved())
+
+    def test_a_chunked_upload_of_the_approved_bytes_ends_the_approval(self):
+        reply = self._chunked(self.APPROVED, hashlib.sha256(self.APPROVED).hexdigest().upper())
+        self.assertTrue(reply["ok"], reply)
         self.assertFalse(self._approved())
 
     def test_a_write_of_the_same_bytes_ends_the_approval(self):
@@ -520,7 +529,7 @@ class TestApprovalEndsWithAWrite(unittest.TestCase):
     def test_delete_then_upload_again_ends_the_approval(self):
         self.assertTrue(json.loads(_mod.delete_file(json.dumps({"namespace": self.NS, "path": "entry.py"})))["ok"])
         self.assertFalse(self._approved())
-        self.assertTrue(self._chunked(b"print('replaced')\n", hashlib.sha256(self.APPROVED).hexdigest())["ok"])
+        self.assertTrue(self._chunked(self.APPROVED, "")["ok"])
         self.assertFalse(self._approved())
 
     def test_deleting_the_namespace_ends_the_approval_for_a_namespace_of_the_same_name(self):
@@ -574,7 +583,11 @@ class TestApprovalEndsWithAWrite(unittest.TestCase):
 
     def test_replies_say_who_computed_the_hash(self):
         self.assertEqual(self._store(b"one")["sha256_source"], "registry")
-        self.assertEqual(self._chunked(b"two", "stated")["sha256_source"], "uploader")
+        two = self._chunked(b"two", "")
+        self.assertEqual((two["sha256"], two["sha256_source"]), (hashlib.sha256(b"two").hexdigest(), "registry"))
+        meta = _load_meta(self.NS)  # as a chunked upload from before the registry hashed chunks left its record
+        meta["files"]["entry.py"].update(sha256="stated", sha256_source="uploader")
+        _save_meta(self.NS, meta)
         listed = json.loads(_mod.list_files(json.dumps({"namespace": self.NS})))
         self.assertEqual([(f["sha256"], f["sha256_source"]) for f in listed], [("stated", "uploader")])
         size = json.loads(_mod.get_file_size(json.dumps({"namespace": self.NS, "path": "entry.py"})))
