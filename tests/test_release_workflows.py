@@ -85,6 +85,18 @@ def test_the_backend_is_built_on_the_pinned_template_of_the_basilisk_it_installs
     assert template.TEMPLATE_SHA256 == "97f085cc38dc1ba2d848b65663929802f589ed50ee1e18bc476b7523e7a71e9b"
 
 
+def test_every_backend_build_takes_the_pinned_template_and_one_hash_seed():
+    """The release builds with `make build`, as a developer does. basilisk orders the method metadata it embeds by
+    Python's hash seed: one seed, one wasm per commit."""
+    recipe = (ROOT / "Makefile").read_text().split("build-backend:\n", 1)[1].split("\n\n", 1)[0]
+    pinned, built = recipe.index("python3 scripts/basilisk_template.py"), recipe.index("python3 -m basilisk")
+    assert pinned < built and 'BASILISK_TEMPLATE_WASM="$$template"' in recipe and '[ -f "$$template" ] ||' in recipe
+    assert "PYTHONHASHSEED=0" in recipe[:built]
+    builds = [line for path in WORKFLOWS.glob("*.yml") for line in path.read_text().splitlines()
+              if "-m basilisk" in line or "make build" in line]
+    assert builds == ["          make build"]
+
+
 @pytest.fixture
 def cache(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
