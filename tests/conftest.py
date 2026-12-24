@@ -19,6 +19,9 @@ import pytest
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 CANISTER_NAME = "ic_file_registry"
 DID_PATH = os.path.join(REPO_ROOT, "ic_file_registry.did")
+# The identity icp deploys and calls as: FILE_REGISTRY_TEST_IDENTITY (e.g. anonymous), else icp's default.
+IDENTITY_ARGS = (["--identity", os.environ["FILE_REGISTRY_TEST_IDENTITY"]]
+                 if os.environ.get("FILE_REGISTRY_TEST_IDENTITY") else [])
 
 
 # ---------------------------------------------------------------------------
@@ -57,7 +60,7 @@ def call_raw(method, arg, update=False):
         f.write(arg)
         f.flush()
         cmd = ["canister", "call", CANISTER_NAME, method, "-e", "local",
-               "--args-file", f.name, "--candid", DID_PATH]
+               "--args-file", f.name, "--candid", DID_PATH] + IDENTITY_ARGS
         if not update:
             cmd.append("--query")
         return _icp(cmd).stdout
@@ -113,22 +116,19 @@ def replica():
 @pytest.fixture(scope="session")
 def canister(replica):
     """Build and deploy ic_file_registry once for the whole test session."""
-    # Build WASM
-    env = os.environ.copy()
-    env["CANISTER_CANDID_PATH"] = DID_PATH
+    # Build WASM as a release does: on the pinned CPython template, with one hash seed (Makefile, build-backend)
     result = subprocess.run(
-        ["python3", "-m", "basilisk", CANISTER_NAME, "src/main.py"],
+        ["make", "build-backend"],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
         timeout=600,
-        env=env,
     )
     if result.returncode != 0:
         pytest.fail(f"Build failed:\n{result.stderr[-1000:]}")
 
     # Deploy
     # -e local: icp also reads the environment from ICP_ENVIRONMENT, which could name mainnet.
-    _icp(["deploy", CANISTER_NAME, "-e", "local", "--yes"], timeout=300)
+    _icp(["deploy", CANISTER_NAME, "-e", "local", "--yes"] + IDENTITY_ARGS, timeout=300)
 
     yield CANISTER_NAME

@@ -221,10 +221,13 @@ class TestDelete:
 # Chunked upload
 # ---------------------------------------------------------------------------
 
+CHUNK_MAX = 256 * 1024  # the most one chunk holds: what the registry hashes in one message
+
+
 class TestChunkedUpload:
     def test_chunked_upload_reassembles_correctly(self, canister):
-        content = b"A" * 600_000 + b"B" * 600_000  # 1.2 MB, 3 chunks of 400KB
-        chunk_size = 400_000
+        content = b"A" * 300_000 + b"B" * 300_000  # 600 KB: 2 chunks of 256 KiB and one of the rest
+        chunk_size = CHUNK_MAX
         chunks = [content[i:i + chunk_size] for i in range(0, len(content), chunk_size)]
         total = len(chunks)
         namespace = "chunk_ns"
@@ -242,14 +245,14 @@ class TestChunkedUpload:
             assert result.get("ok") is True
             assert result["uploaded"] == i + 1
 
-        # finalize does not hash the file; it records the hash the uploader gives.
+        # The registry hashed the chunks as they arrived; the sha256 an uploader states must be that one.
         sha256 = hashlib.sha256(content).hexdigest()
         final = call_canister("finalize_chunked_file",
                               json.dumps({"namespace": namespace, "path": path, "sha256": sha256}),
                               update=True)
         assert final.get("ok") is True
         assert final["size"] == len(content)
-        assert final["sha256"] == sha256
+        assert (final["sha256"], final["sha256_source"]) == (sha256, "registry")
 
         # Read it back the way large files are read: get_file would encode all
         # 1.2 MB at once, which is more than one query may compute.
@@ -262,6 +265,14 @@ class TestChunkedUpload:
                 break
         assert got == content
         _delete_ns(namespace)
+
+    def test_a_chunk_larger_than_one_message_hashes_is_refused(self, canister):
+        result = call_canister("store_file_chunk", json.dumps({
+            "namespace": "chunk_ns", "path": "too_large.bin", "chunk_index": 0, "total_chunks": 1,
+            "data_b64": _b64(b"x" * (CHUNK_MAX + 1)),
+        }), update=True)
+        assert result["error"] == ("chunk 0 of 262,145 bytes is more than the 262,144 bytes the registry hashes in "
+                                   "one message: send the file in chunks of at most that many bytes")
 
     def test_finalize_missing_chunk_returns_error(self, canister):
         result = call_canister("finalize_chunked_file",

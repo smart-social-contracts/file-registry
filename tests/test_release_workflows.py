@@ -107,6 +107,8 @@ def test_every_backend_build_takes_the_pinned_template_and_one_hash_seed():
     builds = [line for path in WORKFLOWS.glob("*.yml") for line in path.read_text().splitlines()
               if "-m basilisk" in line or "make build" in line]
     assert builds == ["          make build"]
+    conftest = (ROOT / "tests" / "conftest.py").read_text()  # the integration tests' build too
+    assert '["make", "build-backend"]' in conftest and "basilisk" not in conftest
 
 
 def test_the_release_checks_that_the_build_emits_the_committed_did():
