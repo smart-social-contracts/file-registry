@@ -16,7 +16,8 @@ Callers, as the test sets them up:
 - **realm**: a realm backend that reads packages; it holds no grant.
 - **controller**: a controller of the canister.
 
-Cells: `allowed`, `refused` (refused for lack of permission, and nothing stored changed), or `open Qn: code allows` /
+Cells: `allowed`, `refused` (refused for lack of permission, and nothing stored changed), `invalid` (refused for every
+caller because no file may have that name; a plain error, and nothing stored changed), or `open Qn: code allows` /
 `open Qn: code refuses` where the code does not do what the docs lead one to expect. The test holds an open cell to what
 the code does today, so it stays visible until the question is decided. A row name with `[…]` is a second case of the
 same method with other arguments.
@@ -42,25 +43,25 @@ same method with other arguments.
 | get_namespace_approval | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | public: realms check it |
 | get_namespace_approval_icc | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | the same read for canisters |
 | store_file | refused | refused | allowed | refused | allowed | refused | refused | refused | allowed | publisher or controller |
-| store_file [registry records] | refused | refused | refused | refused | open Q1: code allows | refused | refused | refused | open Q1: code allows | namespace `""`, path `_acl.json` |
+| store_file [registry records] | invalid | invalid | invalid | invalid | invalid | invalid | invalid | invalid | invalid | namespace `""`, path `_acl.json` |
+| store_file [inside another namespace] | invalid | invalid | invalid | invalid | invalid | invalid | invalid | invalid | invalid | namespace `ext/pkg`, path `1.0.0/new.txt`: a file of `ext/pkg/1.0.0` |
 | delete_file | refused | refused | allowed | refused | allowed | refused | refused | refused | allowed | publisher or controller |
+| delete_file [registry records] | invalid | invalid | invalid | invalid | invalid | invalid | invalid | invalid | invalid | namespace `""`, path `_acl.json` |
 | update_namespace | refused | refused | refused | refused | refused | refused | refused | refused | allowed | controller only |
 | delete_namespace | refused | refused | refused | refused | refused | refused | refused | refused | allowed | controller only |
 | grant_publish | refused | refused | refused | refused | refused | allowed | refused | refused | allowed | a granter, for a version namespace of a package the grantee publishes |
 | set_namespace_approval | refused | refused | refused | refused | refused | refused | allowed | refused | open Q3: code allows | approver; the README does not list the method |
 | revoke_publish | refused | refused | refused | refused | refused | refused | refused | refused | allowed | controller only |
 | store_file_chunk | refused | refused | allowed | refused | allowed | refused | refused | refused | allowed | publisher or controller |
+| store_file_chunk [registry records] | invalid | invalid | invalid | invalid | invalid | invalid | invalid | invalid | invalid | namespace `""`, path `_acl.json` |
 | finalize_chunked_file | refused | refused | allowed | refused | allowed | refused | refused | refused | allowed | publisher or controller |
+| finalize_chunked_file [registry records] | invalid | invalid | invalid | invalid | invalid | invalid | invalid | invalid | invalid | namespace `""`, path `_acl.json` |
 | http_request | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | public HTTP; asks for an update |
 | http_request_update | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | public HTTP |
 | __get_candid_interface_tmp_hack | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | built in by basilisk; not called here |
 
 ## Open questions
 
-- **Q1.** `store_file` (and the other writes) take any namespace text, `""` included, and write `/registry/<namespace>/<path>`. So a
-  caller who may publish on namespace `""` (the operator on `*`, or a controller) can overwrite the registry's own
-  records: `_acl.json`, `_approvals.json`, `_namespaces.json`. The README has the ACL changed only by `grant_publish` and
-  `revoke_publish`, and approvals by an approver. I would expect every caller to be refused there.
 - **Q2.** Not a cell: `finalize_chunked_file` stores the sha256 the uploader states, and an approval stays valid while the
   stored hashes are the approved ones. A publisher of an approved namespace can replace a file through a chunked upload
   that states the old hash, and the approval still holds. I would expect an approval to end when the content changes.
@@ -69,3 +70,9 @@ same method with other arguments.
   once that is fixed.
 - **Q3.** `set_namespace_approval` is not in the README. Its docstring allows a controller as well as an approver. A
   controller's approval names the controller as approver, which realms do not trust by default.
+
+## Decided
+
+- **Q1** (24 Dec): no caller may write a file outside one namespace's own folder. A namespace has plain segments and does
+  not start with `_`; a path has plain segments and is not `_meta.json` or under `__versions/`; a write may not land in
+  another namespace's folder, and a new namespace may not contain one that holds files.

@@ -150,7 +150,7 @@ OPEN = re.compile(r"^open (Q\d+): code (allows|refuses)$")
 
 def _expected(cell):
     """What the code answers today: the cell itself, or for an open cell what the code does."""
-    if cell in ("allowed", "refused"):
+    if cell in ("allowed", "refused", "invalid"):
         return cell
     found = OPEN.match(cell)
     assert found, f"unknown cell {cell!r}"
@@ -194,7 +194,9 @@ def _store(namespace, path, content: bytes):
 
 def _populate():
     """Two packages, the special ACL entries and an approval, each made by whoever does it for real."""
-    for namespace, column in ((TARGET, "publisher"), (UPLOADS, "publisher"), (OTHER, "other publisher"),
+    # The publisher holds "ext/pkg" too, so the case that writes through it is refused for its name alone.
+    for namespace, column in ((TARGET, "publisher"), (UPLOADS, "publisher"), ("ext/pkg", "publisher"),
+                              (OTHER, "other publisher"),
                               ("*", "operator `*`"),
                               ("_granters", "granter"), ("_approvers", "approver")):
         _ok(_as("controller", lambda: main.grant_publish(json.dumps(
@@ -262,6 +264,12 @@ CALLS = {
     "store_file": (None, lambda: _store(TARGET, "new.txt", b"hello")),
     "store_file [registry records]": (None, lambda: _store(
         "", "_acl.json", json.dumps({"*": ["anyone"]}).encode())),
+    "store_file [inside another namespace]": (None, lambda: _store("ext/pkg", "1.0.0/new.txt", b"hello")),
+    "delete_file [registry records]": (None, lambda: main.delete_file(_j(namespace="", path="_acl.json"))),
+    "store_file_chunk [registry records]": (None, lambda: main.store_file_chunk(
+        _j(namespace="", path="_acl.json", chunk_index=0, total_chunks=1, data_b64=_b64(b"{}")))),
+    "finalize_chunked_file [registry records]": (None, lambda: main.finalize_chunked_file(
+        _j(namespace="", path="_acl.json"))),
     "delete_file": (None, lambda: main.delete_file(_j(namespace=TARGET, path="backend/entry.py"))),
     "update_namespace": (None, lambda: main.update_namespace(_j(namespace=TARGET, description="d"))),
     "delete_namespace": (None, lambda: main.delete_namespace(_j(namespace=TARGET))),
@@ -279,14 +287,14 @@ CALLS = {
 
 
 def _outcome(reply):
-    """"allowed", "refused" (for lack of permission), or the text of any other error."""
+    """"allowed", "refused" (for lack of permission) or "invalid" (any other error, such as a name no file may have)."""
     if isinstance(reply, dict):  # an HTTP response
         return "allowed" if reply["status_code"] in (200, 204) else f"HTTP {reply['status_code']}"
     data = json.loads(reply)
     error = data.get("error") if isinstance(data, dict) else None
     if not error:
         return "allowed"
-    return "refused" if str(error).startswith("Unauthorized") else f"error: {error}"
+    return "refused" if str(error).startswith("Unauthorized") else "invalid"
 
 
 CELLS = [(row, column) for row in ROWS if _method_of(row) not in BUILT_INS for column in COLUMNS]
@@ -303,7 +311,7 @@ def test_the_method_answers_the_caller_as_the_table_says(registry, row, column):
 
     outcome = _outcome(got)
     assert outcome == _expected(ROWS[row][column]), f"{row} as {column}: {got}"
-    if outcome == "refused":
+    if outcome != "allowed":
         assert _snapshot(registry) == before, f"{row} as {column} was refused but changed what is stored"
 
 
@@ -323,4 +331,4 @@ def test_every_row_has_a_cell_for_every_caller_and_every_open_cell_a_question():
         assert list(cells) == COLUMNS, row
         for cell in cells.values():
             found = OPEN.match(cell)
-            assert cell in ("allowed", "refused") or (found and found.group(1) in questions), (row, cell)
+            assert cell in ("allowed", "refused", "invalid") or (found and found.group(1) in questions), (row, cell)

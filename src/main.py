@@ -298,6 +298,67 @@ def _ensure_namespace_exists(namespace: str, caller_str: str):
 
 
 # ---------------------------------------------------------------------------
+# Where a file may be written
+# ---------------------------------------------------------------------------
+
+# The registry keeps its own records under top-level names that start with "_" (_acl.json, _chunks/, …) and, inside
+# a namespace, in _meta.json and the __versions folder.
+NAMESPACE_META_FILE = "_meta.json"
+VERSIONS_FOLDER = "__versions"
+
+
+def _bad_segment(value: str) -> bool:
+    return any(s in ("", ".", "..") for s in value.split("/"))
+
+
+def _namespace_error(namespace: str) -> str | None:
+    """Why ``namespace`` cannot hold files, or None."""
+    if not isinstance(namespace, str) or not namespace:
+        return "namespace is empty"
+    if _bad_segment(namespace):
+        return f"namespace '{namespace}' has an empty, '.' or '..' segment"
+    if namespace.startswith("_"):
+        return f"namespace '{namespace}' starts with '_', which the registry keeps for its own records"
+    return None
+
+
+def _path_error(path: str) -> str | None:
+    """Why ``path`` cannot name a file inside a namespace, or None."""
+    if not isinstance(path, str) or not path:
+        return "path is empty"
+    if _bad_segment(path):
+        return f"path '{path}' has an empty, '.' or '..' segment"
+    if path == NAMESPACE_META_FILE or path.split("/")[0] == VERSIONS_FOLDER:
+        return f"path '{path}' is a name the registry keeps for itself"
+    return None
+
+
+def _overlap_error(namespace: str, path: str) -> str | None:
+    """Why ``namespace``/``path`` would be a file of another namespace too, or None.
+
+    A file is stored at ``<namespace>/<path>``, so ``ext/pkg`` + ``1.0.0/entry.py`` and ``ext/pkg/1.0.0`` +
+    ``entry.py`` are the same file, though only one namespace's index would list it.
+    """
+    namespaces = _load_namespaces()
+    place = f"{namespace}/{path}"
+    for other in namespaces:
+        if other != namespace and place.startswith(other + "/"):
+            return f"'{place}' lies inside namespace '{other}'"
+    if namespace in namespaces:
+        return None
+    for other in namespaces:
+        if other.startswith(namespace + "/") and _load_meta(other).get("files"):
+            return f"namespace '{namespace}' would contain namespace '{other}'"
+    return None
+
+
+def _write_target_error(namespace, path) -> str | None:
+    """A JSON error when a file may not be written or deleted at ``namespace``/``path``, or None."""
+    problem = _namespace_error(namespace) or _path_error(path) or _overlap_error(namespace, path)
+    return json.dumps({"error": problem}) if problem else None
+
+
+# ---------------------------------------------------------------------------
 # Access control
 # ---------------------------------------------------------------------------
 
@@ -882,7 +943,7 @@ def store_file(args: text) -> text:
     content_b64 = params["content_b64"]
     content_type = params.get("content_type") or _guess_content_type(path)
 
-    err = _require_publisher(namespace)
+    err = _write_target_error(namespace, path) or _require_publisher(namespace)
     if err:
         return err
 
@@ -950,7 +1011,7 @@ def delete_file(args: text) -> text:
     namespace = params["namespace"]
     path = params["path"].lstrip("/")
 
-    err = _require_publisher(namespace)
+    err = _write_target_error(namespace, path) or _require_publisher(namespace)
     if err:
         return err
 
@@ -1246,7 +1307,7 @@ def store_file_chunk(args: text) -> text:
     data_b64 = params["data_b64"]
     content_type = params.get("content_type") or _guess_content_type(path)
 
-    err = _require_publisher(namespace)
+    err = _write_target_error(namespace, path) or _require_publisher(namespace)
     if err:
         return err
 
@@ -1319,7 +1380,7 @@ def finalize_chunked_file(args: text) -> text:
     namespace = params["namespace"]
     path = params["path"].lstrip("/")
 
-    err = _require_publisher(namespace)
+    err = _write_target_error(namespace, path) or _require_publisher(namespace)
     if err:
         return err
 

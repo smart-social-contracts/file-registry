@@ -445,6 +445,84 @@ class TestPublisherAcl(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Test: where a file may be written
+# ---------------------------------------------------------------------------
+
+class TestWriteTargets(unittest.TestCase):
+    """Writes stay inside one namespace's own folder, away from the registry's records."""
+
+    def setUp(self):
+        TestPublisherAcl.setUp(self)
+        _mock_ic.set_controller(True)  # a controller passes every permission check: only the name can refuse
+
+    def tearDown(self):
+        TestPublisherAcl.tearDown(self)
+
+    def _store(self, namespace, path, content=b"x"):
+        return json.loads(store_file(json.dumps({
+            "namespace": namespace, "path": path, "content_b64": base64.b64encode(content).decode(),
+        })))
+
+    def _refused(self, reply):
+        self.assertIn("error", reply)
+        self.assertNotIn("Unauthorized", reply["error"])
+
+    def _registry_files(self):
+        found = {}
+        for folder, _dirs, names in os.walk(self.tmpdir):
+            for name in names:
+                with open(os.path.join(folder, name), "rb") as f:
+                    found[os.path.relpath(os.path.join(folder, name), self.tmpdir)] = f.read()
+        return found
+
+    def test_the_registry_records_cannot_be_written_as_files(self):
+        _save_acl({"ext/a/1.0.0": ["someone"]})
+        before = self._registry_files()
+        for namespace, path in (("", "_acl.json"), ("_chunks", "x"), ("_approvers", "x"), ("_x", "y")):
+            self._refused(self._store(namespace, path, b'{"*": ["anyone"]}'))
+        self.assertEqual(self._registry_files(), before)
+
+    def test_a_namespace_needs_plain_segments(self):
+        for namespace in ("/ext/a/1.0.0", "ext/a/1.0.0/", "ext//a", "ext/./a", "ext/../_chunks", ".."):
+            self._refused(self._store(namespace, "manifest.json"))
+        self.assertEqual(_load_namespaces(), {})
+
+    def test_a_path_needs_plain_segments_and_no_registry_name(self):
+        for path in ("../_acl.json", "a/../b", "./a", "a//b", "a/", "_meta.json", "__versions/manifest.json/v1"):
+            self._refused(self._store("ext/a/1.0.0", path))
+        self.assertEqual(_load_namespaces(), {})
+
+    def test_names_of_built_websites_and_python_packages_stay_allowed(self):
+        for path in ("_app/immutable/start.js", "pkg/__init__.py", "a/_meta.json", "x/__versions/y"):
+            self.assertTrue(self._store("frontend/site/1.0.0", path)["ok"], path)
+
+    def test_a_write_into_another_namespaces_folder_is_refused(self):
+        self.assertTrue(self._store("ext/pkg/1.0.0", "backend/entry.py", b"one")["ok"])
+        self._refused(self._store("ext/pkg", "1.0.0/backend/entry.py", b"two"))
+        self._refused(self._store("ext/pkg", "other.txt"))  # a new namespace around one that holds files
+        self._refused(self._store("ext/pkg/1.0.0/2.0.0", "entry.py"))  # a new namespace inside one
+        content = json.loads(_mod.get_file(json.dumps({"namespace": "ext/pkg/1.0.0", "path": "backend/entry.py"})))
+        self.assertEqual(base64.b64decode(content["content_b64"]), b"one")
+        self.assertEqual(sorted(_load_namespaces()), ["ext/pkg/1.0.0"])
+
+    def test_a_namespace_beside_another_is_not_an_overlap(self):
+        self.assertTrue(self._store("ext/pkg/1.0.0", "entry.py")["ok"])
+        self.assertTrue(self._store("ext/pkg/1.0.1", "entry.py")["ok"])
+        self.assertTrue(self._store("ext/pkg-two/1.0.0", "entry.py")["ok"])
+
+    def test_delete_and_chunked_upload_check_the_name_too(self):
+        _save_acl({})
+        before = self._registry_files()
+        self._refused(json.loads(_mod.delete_file(json.dumps({"namespace": "", "path": "_acl.json"}))))
+        self._refused(json.loads(_mod.store_file_chunk(json.dumps({
+            "namespace": "", "path": "_acl.json", "chunk_index": 0, "total_chunks": 1,
+            "data_b64": base64.b64encode(b"{}").decode(),
+        }))))
+        self._refused(json.loads(_mod.finalize_chunked_file(json.dumps({"namespace": "", "path": "_acl.json"}))))
+        self.assertEqual(self._registry_files(), before)
+
+
+# ---------------------------------------------------------------------------
 # Test: grant_publish by controllers and by _granters
 # ---------------------------------------------------------------------------
 
