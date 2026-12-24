@@ -1490,6 +1490,27 @@ def delete_namespace(args: text) -> text:
     return json.dumps({"ok": True, "namespace": namespace})
 
 
+@query
+def get_publisher_usage(args: text) -> text:
+    """What a publisher has and may have: the namespaces it created, the bytes written by it (current files and kept
+    copies, uploads in progress apart), and its limit (null for none: a controller or a principal on the "*" ACL is
+    not limited, which this query cannot tell for a controller). Args (JSON): {"principal": str}."""
+    principal = (json.loads(args).get("principal") or "").strip()
+    if not principal:
+        return json.dumps({"error": "principal is required"})
+    namespaces = sum(1 for info in _load_namespaces().values() if info.get("owner") == principal)
+    if principal in _load_acl().get(WILDCARD_NAMESPACE, []):
+        limit = None
+    else:
+        own = _load_json(_registry_file("_publisher_limits.json"), {}).get(principal) or {}
+        limit = {"namespaces": int(own.get("namespaces", PUBLISHER_NAMESPACES_MAX)),
+                 "bytes": int(own.get("bytes", PUBLISHER_BYTES_MAX))}
+    pending = sum(1 for info in _load_namespaces().values() if not _indexed(info))
+    return json.dumps({"principal": principal, "namespaces": namespaces,
+                       "bytes": int(_publisher_bytes().get(principal, 0)), "limit": limit,
+                       "namespaces_not_counted_yet": pending})
+
+
 @update
 def set_publisher_limit(args: text) -> text:
     """Controller-only: what one publisher may have, instead of the defaults (PUBLISHER_NAMESPACES_MAX namespaces it

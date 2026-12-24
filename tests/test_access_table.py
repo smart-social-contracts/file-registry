@@ -275,6 +275,7 @@ CALLS = {
         _j(namespace="ext/pkg/2.0.0", principal=PRINCIPALS["publisher"]))),
     "set_namespace_approval": (None, lambda: main.set_namespace_approval(_j(namespace=TARGET, status="rejected"))),
     "revoke_publish": (None, lambda: main.revoke_publish(_j(namespace=TARGET, principal=PRINCIPALS["publisher"]))),
+    "get_publisher_usage": (None, lambda: main.get_publisher_usage(_j(principal=PRINCIPALS["publisher"]))),
     "set_publisher_limit": (None, lambda: main.set_publisher_limit(
         _j(principal=PRINCIPALS["publisher"], namespaces=300, bytes=200_000_000))),
     "store_file_chunk": (None, lambda: main.store_file_chunk(

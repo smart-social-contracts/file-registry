@@ -201,8 +201,8 @@ last); only its current files alone refuse a write. A namespace over a cap takes
 it over.
 
 A publisher that is neither a controller nor on the `*` ACL creates at most 200 namespaces and has at most 100 MB
-written by it (each file and kept copy counts for whoever wrote it). `set_publisher_limit` changes that for one
-principal.
+written by it (each file and kept copy counts for whoever wrote it). `get_publisher_usage {principal}` (public)
+says what it has and may have; `set_publisher_limit` changes that for one principal.
 
 A chunked upload numbers its chunks 0 to `total_chunks - 1` and sends them at most 8 ahead of the next one expected;
 one that is over a namespace's or its publisher's bytes is refused as its chunks come in, a publisher's unfinished

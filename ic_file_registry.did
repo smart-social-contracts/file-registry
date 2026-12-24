@@ -121,6 +121,7 @@ service : {
   "set_namespace_approval" : (text) -> (text);
   "revoke_publish" : (text) -> (text);
   "set_publisher_limit" : (text) -> (text);
+  "get_publisher_usage" : (text) -> (text) query;
   "store_file_chunk" : (text) -> (text);
   "finalize_chunked_file" : (text) -> (text);
   "http_request" : (HttpRequest) -> (HttpResponseIncoming) query;

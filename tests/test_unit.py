@@ -1092,6 +1092,16 @@ class TestQuotas(unittest.TestCase):
         for ns in ("ext/a/1.0.0", "ext/b/1.0.0", "ext/c/1.0.0", "ext/d/1.0.0"):
             self.assertTrue(self._store(ns, "f", 900)["ok"], ns)
 
+    def test_an_operator_reads_what_a_publisher_has_and_may_have(self):
+        self.assertTrue(self._store("ext/a/1.0.0", "f", 300)["ok"])
+        self.assertTrue(self._store("ext/a/1.0.0", "f", 200)["ok"])  # the first version is kept as a copy
+        usage = json.loads(_mod.get_publisher_usage(json.dumps({"principal": self.ME})))
+        self.assertEqual((usage["namespaces"], usage["bytes"], usage["limit"]),
+                         (1, 500, {"namespaces": 3, "bytes": 3000}))
+        self.assertEqual(usage["namespaces_not_counted_yet"], 0)
+        _save_acl({"*": [self.ME]})
+        self.assertIsNone(json.loads(_mod.get_publisher_usage(json.dumps({"principal": self.ME})))["limit"])
+
     def test_a_principal_that_publishes_everywhere_has_no_publisher_limit_but_the_namespace_caps(self):
         _save_acl({"*": [self.ME]})
         for n in range(4):
