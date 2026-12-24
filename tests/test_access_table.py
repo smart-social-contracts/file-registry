@@ -42,8 +42,6 @@ PRINCIPALS = {
 }
 TARGET = "ext/pkg/1.0.0"
 OTHER = "ext/other/1.0.0"
-# Chunked uploads stage under _chunks/<namespace>__<path>, which needs a namespace without "/" (see the report).
-UPLOADS = "uploads"
 
 
 # -- the canister, loaded as a plain module ----------------------------------------------------------------------------
@@ -195,7 +193,7 @@ def _store(namespace, path, content: bytes):
 def _populate():
     """Two packages, the special ACL entries and an approval, each made by whoever does it for real."""
     # The publisher holds "ext/pkg" too, so the case that writes through it is refused for its name alone.
-    for namespace, column in ((TARGET, "publisher"), (UPLOADS, "publisher"), ("ext/pkg", "publisher"),
+    for namespace, column in ((TARGET, "publisher"), ("ext/pkg", "publisher"),
                               (OTHER, "other publisher"),
                               ("*", "operator `*`"),
                               ("_granters", "granter"), ("_approvers", "approver")):
@@ -236,7 +234,7 @@ def _http(method="GET"):
 def _start_chunked_upload():
     """A publisher's upload of one chunk, which the caller under test then finalizes."""
     _ok(_as("publisher", lambda: main.store_file_chunk(
-        _j(namespace=UPLOADS, path="big.wasm", chunk_index=0, total_chunks=1, data_b64=_b64(b"\0asm")))))
+        _j(namespace=TARGET, path="big.wasm", chunk_index=0, total_chunks=1, data_b64=_b64(b"\0asm")))))
 
 
 # Row -> (setup run before the caller acts, or None; the call that works for an allowed caller).
@@ -278,9 +276,9 @@ CALLS = {
     "set_namespace_approval": (None, lambda: main.set_namespace_approval(_j(namespace=TARGET, status="rejected"))),
     "revoke_publish": (None, lambda: main.revoke_publish(_j(namespace=TARGET, principal=PRINCIPALS["publisher"]))),
     "store_file_chunk": (None, lambda: main.store_file_chunk(
-        _j(namespace=UPLOADS, path="big.wasm", chunk_index=0, total_chunks=2, data_b64=_b64(b"\0asm")))),
+        _j(namespace=TARGET, path="big.wasm", chunk_index=0, total_chunks=2, data_b64=_b64(b"\0asm")))),
     "finalize_chunked_file": (_start_chunked_upload, lambda: main.finalize_chunked_file(
-        _j(namespace=UPLOADS, path="big.wasm"))),
+        _j(namespace=TARGET, path="big.wasm"))),
     "http_request": (None, lambda: main.http_request(_http())),
     "http_request_update": (None, lambda: main.http_request_update(_http())),
 }

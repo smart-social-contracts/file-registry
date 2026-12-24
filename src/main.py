@@ -1272,14 +1272,18 @@ def revoke_publish(args: text) -> text:
 # Chunked upload — for files > 1 MB (e.g. WASMs)
 # ---------------------------------------------------------------------------
 
+def _staging_key(namespace: str, path: str) -> str:
+    """One name per (namespace, path), without "/": a staging file sits directly in _chunks, and two different
+    uploads never share one."""
+    return hashlib.sha256(json.dumps([namespace, path]).encode("utf-8")).hexdigest()
+
+
 def _chunk_file_path(namespace: str, path: str, chunk_index: int) -> str:
-    safe_key = f"{namespace}__{path.replace('/', '__')}"
-    return os.path.join(CHUNKS_DIR, f"{safe_key}_{chunk_index:04d}")
+    return os.path.join(CHUNKS_DIR, f"{_staging_key(namespace, path)}_{chunk_index:04d}")
 
 
 def _assembly_path(namespace: str, path: str) -> str:
-    safe_key = f"{namespace}__{path.replace('/', '__')}"
-    return os.path.join(CHUNKS_DIR, f"{safe_key}__assembly")
+    return os.path.join(CHUNKS_DIR, f"{_staging_key(namespace, path)}__assembly")
 
 
 def _upload_key(namespace: str, path: str) -> str:

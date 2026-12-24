@@ -8,7 +8,7 @@ Callers, as the test sets them up:
 
 - **anonymous**: the anonymous principal.
 - **stranger**: a signed-in principal with no grant.
-- **publisher**: a publisher of the namespace the call names (`ext/pkg/1.0.0`; `uploads` for the chunked upload).
+- **publisher**: a publisher of the namespace the call names (`ext/pkg/1.0.0`, and `ext/pkg` for the overlap case).
 - **other publisher**: a publisher of another namespace (`ext/other/1.0.0`) only.
 - **operator `*`**: the fleet publisher, granted the namespace `*`.
 - **granter**: a principal on `_granters` (the marketplace).

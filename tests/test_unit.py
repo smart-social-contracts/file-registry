@@ -195,10 +195,15 @@ class TestPathHelpers(unittest.TestCase):
         self.assertEqual(result, f"{REGISTRY_DIR}/extensions/_meta.json")
 
     def test_chunk_file_path(self):
-        result = _chunk_file_path("extensions", "hello_world/entry.py", 0)
-        self.assertIn(CHUNKS_DIR, result)
-        self.assertIn("extensions", result)
-        self.assertIn("0000", result)
+        result = _chunk_file_path("ext/hello_world/1.0.0", "backend/entry.py", 0)
+        self.assertEqual(os.path.dirname(result), CHUNKS_DIR)  # directly in _chunks, whatever the namespace
+        self.assertTrue(result.endswith("_0000"))
+
+    def test_different_uploads_never_share_a_staging_file(self):
+        # "a" + "b/c" and "a__b" + "c" both made "a__b__c" when the name was built from the parts.
+        pairs = [("a", "b/c"), ("a__b", "c"), ("a/b", "c"), ("ext/x/1.0.0", "y")]
+        self.assertEqual(len({_chunk_file_path(ns, p, 0) for ns, p in pairs}), len(pairs))
+        self.assertEqual(len({_mod._assembly_path(ns, p) for ns, p in pairs}), len(pairs))
 
     def test_chunk_file_path_index_padding(self):
         p0 = _chunk_file_path("ns", "file.bin", 0)
@@ -503,6 +508,18 @@ class TestApprovalEndsWithAWrite(unittest.TestCase):
     def test_a_write_of_the_same_bytes_ends_the_approval(self):
         self.assertTrue(self._store(self.APPROVED)["ok"])
         self.assertFalse(self._approved())
+
+    def test_a_chunked_upload_works_into_a_package_namespace(self):
+        _mock_ic.set_controller(True)
+        _mod.store_file_chunk(json.dumps({
+            "namespace": "ext/hello/1.0.0", "path": "backend/big.bin", "chunk_index": 0, "total_chunks": 1,
+            "data_b64": base64.b64encode(b"\0asm").decode(),
+        }))
+        reply = json.loads(_mod.finalize_chunked_file(json.dumps({"namespace": "ext/hello/1.0.0",
+                                                                   "path": "backend/big.bin"})))
+        self.assertTrue(reply["ok"], reply)
+        got = json.loads(_mod.get_file(json.dumps({"namespace": "ext/hello/1.0.0", "path": "backend/big.bin"})))
+        self.assertEqual(base64.b64decode(got["content_b64"]), b"\0asm")
 
     def test_replies_say_who_computed_the_hash(self):
         self.assertEqual(self._store(b"one")["sha256_source"], "registry")
