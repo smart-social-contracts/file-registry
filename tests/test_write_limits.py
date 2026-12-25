@@ -105,6 +105,21 @@ class TestTheIndexOfANamespace(LimitCase):
                 {"namespace": ns, "path": f"frontend/{'f' * 100}0.js"}))).get("ok"))
             self.assertTrue(self.write(ns, "frontend/again.js", b"").get("ok"))
 
+    def test_the_index_cap_is_in_utf8_bytes_as_the_canister_writes_json(self):
+        from tests.test_catalogue_bounds import EMOJI, canister_json
+
+        ns = "ext/wide/1.0.0"
+        with mock.patch.object(_mod, "PACKAGE_INDEX_BYTES_MAX", 4000), canister_json():
+            n = 0
+            while True:
+                reply = self.write(ns, f"frontend/{EMOJI * 25}{n}.js", b"")
+                if "error" in reply:
+                    break
+                n += 1
+            self.assertIn(f"the index of namespace {ns}, its files and their kept copies,", reply["error"])
+            self.assertIn(EMOJI, open(_mod._meta_path(ns), encoding="utf-8").read())
+            self.assertLessEqual(os.path.getsize(_mod._meta_path(ns)), 4000)
+
     def test_a_replacement_in_a_full_index_drops_the_oldest_copies_instead_of_refusing(self):
         ns = "ext/rewritten/1.0.0"
         with mock.patch.object(_mod, "PACKAGE_INDEX_BYTES_MAX", 6000):

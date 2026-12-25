@@ -464,6 +464,17 @@ def _load_json(path: str, default):
         return default
 
 
+def _utf8_bytes(text: str) -> int:
+    """The bytes ``text`` takes in UTF-8. Byte bounds are counted so: the canister's json writes non-ASCII as it is,
+    not as \\u escapes, so the length of its JSON text is a count of characters."""
+    return len(text.encode("utf-8", "surrogatepass"))
+
+
+def _json_bytes(value) -> int:
+    """The bytes of ``value``'s JSON text, as this Python writes it, in UTF-8."""
+    return _utf8_bytes(json.dumps(value))
+
+
 def _save_json(path: str, value) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
@@ -550,15 +561,15 @@ def _make_room(namespace: str, path: str, meta: dict, new_size: int, caller_str:
     kept_bytes = sum(int(h.get("size", 0) or 0) for _t, _p, h in candidates)
     # The index after the write: an entry for the file, and one for the version it replaces, kept as a copy
     index_cap = PACKAGE_INDEX_BYTES_MAX if namespace.split("/")[0] in DELEGABLE_KINDS else OTHER_INDEX_BYTES_MAX
-    entry_bytes = len(json.dumps(path)) + len(json.dumps(content_type)) + _INDEX_ENTRY_BYTES
-    index = len(json.dumps(meta)) + 2 * entry_bytes
+    entry_bytes = _json_bytes(path) + _json_bytes(content_type) + _INDEX_ENTRY_BYTES
+    index = _json_bytes(meta) + 2 * entry_bytes
     drop = []
     for entry in candidates:
         if current + kept_bytes <= bytes_cap and index <= index_cap:
             break
         drop.append(entry)
         kept_bytes -= int(entry[2].get("size", 0) or 0)
-        index -= entry_bytes if entry[0] is None else len(json.dumps(entry[2])) + 2
+        index -= entry_bytes if entry[0] is None else _json_bytes(entry[2]) + 2
     if index > index_cap:
         return _limit_refusal(f"the index of namespace {namespace}, its files and their kept copies,", index, index_cap,
                               "bytes", "delete files it no longer needs"), True
@@ -645,13 +656,13 @@ _LISTED_CATEGORIES, _LISTED_CATEGORY_BYTES = 8, 40
 
 
 def _json_cut(value: str, budget: int) -> str:
-    """The longest start of ``value`` whose JSON is at most ``budget`` bytes."""
-    if len(json.dumps(value)) <= budget:
+    """The longest start of ``value`` whose JSON is at most ``budget`` bytes in UTF-8."""
+    if _json_bytes(value) <= budget:
         return value
     low, high = 0, len(value)
     while low < high:  # the longest prefix that fits
         mid = (low + high + 1) // 2
-        if len(json.dumps(value[:mid])) <= budget:
+        if _json_bytes(value[:mid]) <= budget:
             low = mid
         else:
             high = mid - 1
@@ -659,7 +670,8 @@ def _json_cut(value: str, budget: int) -> str:
 
 
 def _manifest_summary(manifest) -> dict:
-    """The fields of ``manifest`` a listing shows, at most SUMMARY_BYTES_MAX bytes as JSON; others are left out."""
+    """The fields of ``manifest`` a listing shows, at most SUMMARY_BYTES_MAX bytes as JSON in UTF-8; others are left
+    out."""
     if not isinstance(manifest, dict):
         return {}
     summary = {}
@@ -679,7 +691,7 @@ def _manifest_summary(manifest) -> dict:
         summary["categories"] = [_json_cut(c, _LISTED_CATEGORY_BYTES) for c in categories if isinstance(c, str)][
             :_LISTED_CATEGORIES]
     for key in ["categories"] + [k for k, _ in reversed(_LISTED_TEXT)]:
-        if len(json.dumps(summary)) <= SUMMARY_BYTES_MAX:
+        if _json_bytes(summary) <= SUMMARY_BYTES_MAX:
             break
         summary.pop(key, None)
     return summary
@@ -841,8 +853,8 @@ def _codex_entry(package: str):
 
 def _listing_page(listing: str, after: str) -> tuple:
     """``(page, next)`` of ``listing`` ("extensions" or "codices"): the JSON text of a list of the packages after the
-    id ``after``, by id, as many as fit in LISTING_BYTES_MAX bytes (one at least), reading only their own records, and
-    the ``after`` that gives the next page, or None when there is none."""
+    id ``after``, by id, as many as fit in LISTING_BYTES_MAX bytes of UTF-8 (one at least), reading only their own
+    records, and the ``after`` that gives the next page, or None when there is none."""
     build = _extension_entry if listing == "extensions" else _codex_entry
     entries, size, last = [], 2, None
     for package in _catalog_ids(listing):
@@ -851,10 +863,11 @@ def _listing_page(listing: str, after: str) -> tuple:
         entry = build(package)
         if entry is None:
             continue
-        if entries and size + len(entry) + 2 > LISTING_BYTES_MAX:
+        entry_bytes = _utf8_bytes(entry)
+        if entries and size + entry_bytes + 2 > LISTING_BYTES_MAX:
             return "[" + ", ".join(entries) + "]", last
         entries.append(entry)
-        size += len(entry) + 2
+        size += entry_bytes + 2
         last = package
     return "[" + ", ".join(entries) + "]", None
 

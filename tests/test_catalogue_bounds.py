@@ -13,7 +13,18 @@ from unittest import mock
 from tests.test_approval_digest import RegistryCase
 from tests.test_unit import _load_namespaces, _mock_ic, _mod, _save_namespaces
 
-EMOJI = "\U0001F600"  # 4 bytes in UTF-8, 12 as JSON ("\ud83d\ude00")
+EMOJI = "\U0001F600"  # 4 bytes in UTF-8; 12 as this Python's JSON ("\ud83d\ude00"), 4 as the canister's
+_DUMPS = json.dumps
+
+
+def canister_json():
+    """json.dumps as the canister's Python writes it: non-ASCII as it is, not as \\u escapes."""
+
+    def dumps(*args, **kwargs):
+        kwargs["ensure_ascii"] = False
+        return _DUMPS(*args, **kwargs)
+
+    return mock.patch.object(json, "dumps", dumps)
 
 
 def manifest_of(ext_id, **extra):
@@ -120,6 +131,46 @@ class TestAListingShowsFieldsBoundedInBytes(CatalogueCase):
         self.write("ext/law/1.0.0", "manifest.json", manifest_of("law"))  # no longer a codex
         self.assertEqual([c["codex_id"] for c in json.loads(_mod.list_codices())], ["old"])
         self.assertEqual([e["ext_id"] for e in json.loads(_mod.list_extensions())], ["law"])
+
+
+class TestTheBoundsAreInUtf8BytesAsTheCanisterWritesJson(CatalogueCase):
+    """The canister's JSON keeps non-ASCII as it is: a bound on the length of its JSON text would count characters."""
+
+    def setUp(self):
+        super().setUp()
+        patch = canister_json()
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_a_listed_manifest_is_at_most_1536_bytes_of_utf8_and_an_entry_about_2_kb(self):
+        self.write("ext/heavy/1.0.0", "manifest.json", heaviest_manifest("heavy"))
+        stored = _mod._catalog_path("extensions", "heavy", "v", "1.0.0.json")
+        self.assertIn(EMOJI, open(stored, encoding="utf-8").read())  # kept as it is, as on the canister
+        self.assertLessEqual(os.path.getsize(stored), _mod.SUMMARY_BYTES_MAX)
+        (entry,) = json.loads(_mod.list_extensions())
+        self.assertTrue(entry["manifest"])
+        without_versions = {k: v for k, v in entry.items() if k != "versions"}
+        self.assertLessEqual(len(json.dumps(without_versions).encode("utf-8")), 2048)
+
+    def test_a_page_is_at_most_its_bound_in_utf8_bytes(self):
+        ids = [f"h{n:02}" for n in range(12)]
+        for ext_id in ids:
+            self.write(f"ext/{ext_id}/1.0.0", "manifest.json", heaviest_manifest(ext_id))
+        seen, after, pages = [], "", 0
+        with mock.patch.object(_mod, "LISTING_BYTES_MAX", 6000):
+            while True:
+                text = _mod.list_extensions_page(json.dumps({"after": after}))
+                page = json.loads(text)
+                items_text = json.dumps(page["items"])
+                if len(page["items"]) > 1:
+                    self.assertLessEqual(len(items_text.encode("utf-8")), 6000)
+                seen += [e["ext_id"] for e in page["items"]]
+                pages += 1
+                if not page["next"]:
+                    break
+                after = page["next"]
+        self.assertEqual(seen, ids)
+        self.assertGreaterEqual(pages, 3)
 
 
 class TestOneRecordPerPackage(CatalogueCase):
