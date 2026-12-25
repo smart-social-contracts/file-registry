@@ -58,7 +58,9 @@ same method with other arguments.
 | get_publisher_usage | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | public: what a publisher has and may have |
 | store_file_chunk | refused | refused | allowed | refused | allowed | refused | refused | refused | allowed | publisher or controller |
 | store_file_chunk [registry records] | invalid | invalid | invalid | invalid | invalid | invalid | invalid | invalid | invalid | namespace `""`, path `_acl.json` |
-| finalize_chunked_file | refused | refused | allowed | refused | allowed | refused | refused | refused | allowed | publisher or controller |
+| store_file_chunk [another's upload] | refused | refused | allowed | refused | refused | refused | refused | refused | refused | chunk 1 of the publisher's upload: only its starter goes on with an upload (chunk 0 starts one for anyone who may write) |
+| finalize_chunked_file | refused | refused | allowed | refused | allowed | refused | refused | refused | allowed | publisher or controller, finalizing its own upload |
+| finalize_chunked_file [another's upload] | refused | refused | allowed | refused | refused | refused | refused | refused | refused | the publisher's upload: only its starter finalizes it |
 | finalize_chunked_file [registry records] | invalid | invalid | invalid | invalid | invalid | invalid | invalid | invalid | invalid | namespace `""`, path `_acl.json` |
 | http_request | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | public HTTP; asks for an update |
 | http_request_update | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | public HTTP |

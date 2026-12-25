@@ -261,6 +261,11 @@ A publisher that is neither a controller nor on the `*` ACL creates at most 200 
 written by it (each file and kept copy counts for whoever wrote it). `get_publisher_usage {principal}` (public)
 says what it has and may have; `set_publisher_limit` changes that for one principal.
 
+An upload in progress is its starter's: chunk 0 starts one for whoever sends it (and starts it again), and the other
+chunks, with the `total_chunks` chunk 0 gave, and `finalize_chunked_file` are the starter's own. `scripts/upload_file.py`
+states the sha256 of the file it sends, so the registry stores nothing it did not receive whole, and checks the one it
+answers.
+
 A chunked upload numbers its chunks 0 to `total_chunks - 1` and sends them at most 8 ahead of the next one expected;
 one that is over a namespace's or its publisher's bytes is refused as its chunks come in, a publisher's unfinished
 uploads counting with what it has published, in `store_file` and `finalize_chunked_file` too. An uploader that is not a controller has at most 32 uploads in progress.

@@ -237,10 +237,22 @@ def _http(method="GET"):
     return {"method": method, "url": f"/{TARGET}/manifest.json", "headers": [], "body": b""}
 
 
-def _start_chunked_upload():
-    """A publisher's upload of one chunk, which the caller under test then finalizes."""
-    _ok(_as("publisher", lambda: main.store_file_chunk(
+UPLOADERS = ("publisher", "operator `*`", "controller")  # the callers who may upload into TARGET
+
+
+def _start_own_upload(column):
+    """The caller's own upload of one chunk (a publisher's, for a caller who may not upload), which it finalizes."""
+    starter = column if column in UPLOADERS else "publisher"
+    _ok(_as(starter, lambda: main.store_file_chunk(
         _j(namespace=TARGET, path="big.wasm", chunk_index=0, total_chunks=1, data_b64=_b64(b"\0asm")))))
+
+
+def _start_publishers_upload(total):
+    """A publisher's upload, which the caller under test then goes on with: its chunk 1, or its finalize."""
+    def start(_column):
+        _ok(_as("publisher", lambda: main.store_file_chunk(
+            _j(namespace=TARGET, path="big.wasm", chunk_index=0, total_chunks=total, data_b64=_b64(b"\0asm")))))
+    return start
 
 
 # Row -> (setup run before the caller acts, or None; the call that works for an allowed caller).
@@ -288,7 +300,11 @@ CALLS = {
         _j(principal=PRINCIPALS["publisher"], namespaces=300, bytes=200_000_000))),
     "store_file_chunk": (None, lambda: main.store_file_chunk(
         _j(namespace=TARGET, path="big.wasm", chunk_index=0, total_chunks=2, data_b64=_b64(b"\0asm")))),
-    "finalize_chunked_file": (_start_chunked_upload, lambda: main.finalize_chunked_file(
+    "store_file_chunk [another's upload]": (_start_publishers_upload(2), lambda: main.store_file_chunk(
+        _j(namespace=TARGET, path="big.wasm", chunk_index=1, total_chunks=2, data_b64=_b64(b"more")))),
+    "finalize_chunked_file": (_start_own_upload, lambda: main.finalize_chunked_file(
+        _j(namespace=TARGET, path="big.wasm"))),
+    "finalize_chunked_file [another's upload]": (_start_publishers_upload(1), lambda: main.finalize_chunked_file(
         _j(namespace=TARGET, path="big.wasm"))),
     "http_request": (None, lambda: main.http_request(_http())),
     "http_request_update": (None, lambda: main.http_request_update(_http())),
@@ -313,7 +329,7 @@ CELLS = [(row, column) for row in ROWS if _method_of(row) not in BUILT_INS for c
 def test_the_method_answers_the_caller_as_the_table_says(registry, row, column):
     setup, call = CALLS[row]
     if setup:
-        setup()
+        setup(column)
     before = _snapshot(registry)
 
     got = _as(column, call)

@@ -2203,7 +2203,9 @@ def store_file_chunk(args: text) -> text:
     Chunks are expected in order (0, 1, 2, …); out-of-order chunks are staged on
     disk and folded in once the gap is filled, at most HASH_BYTES_PER_MESSAGE bytes
     a message (see the note above _active_uploads). A chunk is at most
-    HASH_BYTES_PER_MESSAGE bytes. Chunk 0 starts the upload again.
+    HASH_BYTES_PER_MESSAGE bytes. Chunk 0 starts the upload again, for whoever
+    sends it; the other chunks, with the total_chunks chunk 0 gave, and
+    finalize_chunked_file are the starter's own.
 
     Args (JSON): {
         "namespace": str,
@@ -2275,6 +2277,14 @@ def store_file_chunk(args: text) -> text:
         uploads[key] = {"namespace": namespace, "path": path, "started": ic.time(), "by": caller_str}
         _save_json(_uploads_file(), uploads)
 
+    # An upload is its starter's: chunk 0 starts one (again) for whoever sends it, the other chunks and finalize are
+    # the starter's own, and its number of chunks is the one chunk 0 gave.
+    if st.get("by") != ic.caller().to_str():
+        return json.dumps({"error": f"Unauthorized: the upload of {namespace}/{path} in progress was started by "
+                                    "another principal: start your own with chunk 0"})
+    if total_chunks != st["total"]:
+        return json.dumps({"error": f"total_chunks {total_chunks} is not the {st['total']} chunk 0 gave this upload: "
+                                    "start it again with chunk 0"})
     if chunk_index > st["next"] + CHUNK_WINDOW:
         return json.dumps({"error": f"chunk {chunk_index} is more than {CHUNK_WINDOW} ahead of chunk {st['next']}, "
                                     "the next one expected: send the chunks in order"})
@@ -2284,8 +2294,6 @@ def store_file_chunk(args: text) -> text:
     if refused:
         _drop_staging(key)
         return refused
-
-    st["total"] = total_chunks
 
     budget = HASH_BYTES_PER_MESSAGE
     if chunk_index == st["next"]:
@@ -2337,6 +2345,9 @@ def finalize_chunked_file(args: text) -> text:
             "error": f"No active upload for {namespace}/{path} "
                      f"(state lost — re-upload from chunk 0)"
         })
+    if st.get("by") != ic.caller().to_str():
+        return json.dumps({"error": f"Unauthorized: the upload of {namespace}/{path} in progress was started by "
+                                    "another principal"})
     _fold_staged(namespace, path, st, HASH_BYTES_PER_MESSAGE)
     if st["next"] != st["total"]:
         if st["next"] in st["staged"]:

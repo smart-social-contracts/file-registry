@@ -72,6 +72,7 @@ def _reply_text(output: str) -> str:
 def upload_single(canister_id: str, namespace: str, path: str,
                   file_bytes: bytes, content_type: str, network: str):
     total_size = len(file_bytes)
+    local_sha256 = hashlib.sha256(file_bytes).hexdigest()
     print(f"  {namespace}/{path}  ({total_size:,} bytes, {content_type})", end=" ")
 
     if total_size <= CHUNK_SIZE:
@@ -85,6 +86,9 @@ def upload_single(canister_id: str, namespace: str, path: str,
         result = json.loads(raw)
         if "error" in result:
             print(f"FAILED: {result['error']}")
+            return False
+        if result.get("sha256") != local_sha256:
+            print(f"FAILED: the registry holds sha256 {result.get('sha256')}, not this file's {local_sha256}")
             return False
         print(f"OK  sha256={result['sha256'][:12]}...")
         return True
@@ -110,13 +114,17 @@ def upload_single(canister_id: str, namespace: str, path: str,
             print(f"  chunk {i + 1}/{num_chunks} OK")
 
         # Finalize; one that still has staged chunks to append says "again": it appends a few a message.
-        payload = json.dumps({"namespace": namespace, "path": path})
+        # The registry refuses the file, storing nothing, when what it received is not this file
+        payload = json.dumps({"namespace": namespace, "path": path, "sha256": local_sha256})
         result = {"again": True}
         while result.get("again"):
             raw = icp_call(canister_id, "finalize_chunked_file", payload, network)
             result = json.loads(raw)
         if "error" in result:
             print(f"  finalize FAILED: {result['error']}")
+            return False
+        if result.get("sha256") != local_sha256:
+            print(f"  finalize FAILED: the registry holds sha256 {result.get('sha256')}, not this file's {local_sha256}")
             return False
         print(f"  finalize OK  sha256={result['sha256'][:12]}...  size={result['size']:,}")
         return True
