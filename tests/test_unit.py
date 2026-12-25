@@ -1305,8 +1305,8 @@ class TestQuotas(unittest.TestCase):
 class TestCatalogHttpRoutes(unittest.TestCase):
     def test_api_routes_are_not_file_lookups(self):
         original = _mod._listing_page
-        _mod._listing_page = lambda listing, after: ([{"ext_id": "agora"}] if listing == "extensions"
-                                                     else [{"codex_id": "common"}], None)
+        _mod._listing_page = lambda listing, after: ('[{"ext_id": "agora"}]' if listing == "extensions"
+                                                     else '[{"codex_id": "common"}]', None)
         try:
             ext = _mod._handle_http({"method": "GET", "url": "/api/extensions"})
             codex = _mod._handle_http({"method": "GET", "url": "/api/codices?x=1"})

@@ -800,42 +800,52 @@ def _catalog_ids(listing: str) -> list:
 
 
 def _extension_entry(package: str):
+    """A package's listing entry as JSON text, None for none. The listed fields are the record's own JSON text, as
+    _catalog_update wrote it: put in as they are, neither parsed nor written again."""
     versions = sorted(_catalog_versions("extensions", package), key=_parse_semver)
     if not versions:
         return None
     latest = versions[-1]
-    manifest = _load_json(_catalog_path("extensions", package, "v", latest + ".json"), {})
-    return {"ext_id": package, "versions": versions, "latest": latest, "manifest": manifest}
+    try:
+        with open(_catalog_path("extensions", package, "v", latest + ".json"), "r") as f:
+            manifest = f.read()
+    except (OSError, UnicodeDecodeError):
+        manifest = "{}"
+    if not (manifest.startswith("{") and manifest.endswith("}")):
+        manifest = "{}"
+    return (f'{{"ext_id": {json.dumps(package)}, "versions": {json.dumps(versions)}, "latest": {json.dumps(latest)}, '
+            f'"manifest": {manifest}}}')
 
 
 def _codex_entry(package: str):
+    """A codex's listing entry as JSON text, None for none."""
     keys = _catalog_versions("codices", package)
     versions = sorted({k.split(":", 1)[1] for k in keys}, key=_parse_semver)
     if not versions:
         return None
     latest = versions[-1]
-    return {"codex_id": package, "versions": versions, "latest": latest,
-            "namespace_prefix": "ext" if f"ext:{latest}" in keys else "codex"}
+    return json.dumps({"codex_id": package, "versions": versions, "latest": latest,
+                       "namespace_prefix": "ext" if f"ext:{latest}" in keys else "codex"})
 
 
 def _listing_page(listing: str, after: str) -> tuple:
-    """``(page, next)`` of ``listing`` ("extensions" or "codices"): the packages after the id ``after``, by id, as many
-    as fit in LISTING_BYTES_MAX bytes of JSON (one at least), reading only their own records, and the ``after`` that
-    gives the next page, or None when there is none."""
-    key, build = ("ext_id", _extension_entry) if listing == "extensions" else ("codex_id", _codex_entry)
-    page, size = [], 2
+    """``(page, next)`` of ``listing`` ("extensions" or "codices"): the JSON text of a list of the packages after the
+    id ``after``, by id, as many as fit in LISTING_BYTES_MAX bytes (one at least), reading only their own records, and
+    the ``after`` that gives the next page, or None when there is none."""
+    build = _extension_entry if listing == "extensions" else _codex_entry
+    entries, size, last = [], 2, None
     for package in _catalog_ids(listing):
         if after and package <= after:
             continue
         entry = build(package)
         if entry is None:
             continue
-        cost = len(json.dumps(entry)) + 2
-        if page and size + cost > LISTING_BYTES_MAX:
-            return page, page[-1][key]
-        page.append(entry)
-        size += cost
-    return page, None
+        if entries and size + len(entry) + 2 > LISTING_BYTES_MAX:
+            return "[" + ", ".join(entries) + "]", last
+        entries.append(entry)
+        size += len(entry) + 2
+        last = package
+    return "[" + ", ".join(entries) + "]", None
 
 
 def _latest_version(kind: str, package: str) -> str:
@@ -1424,7 +1434,7 @@ def list_extensions() -> text:
                     "manifest": dict|null}, ...]
     `manifest` is the latest version's manifest.json, its listed fields only (_manifest_summary).
     """
-    return json.dumps(_listing_page("extensions", "")[0])
+    return _listing_page("extensions", "")[0]
 
 
 @query
@@ -1432,7 +1442,7 @@ def list_extensions_page(args: text) -> text:
     """A page of list_extensions. Args (JSON): {"after": str} (an ext_id, or "" for the first page).
     Returns JSON: {"items": [as list_extensions], "next": str|null}: "next" is the "after" of the next page."""
     items, after = _listing_page("extensions", _after_of(args))
-    return json.dumps({"items": items, "next": after})
+    return f'{{"items": {items}, "next": {json.dumps(after)}}}'
 
 
 @query
@@ -1449,7 +1459,7 @@ def list_codices() -> text:
                     "namespace_prefix": "ext"|"codex"}, ...]
     `namespace_prefix` is that of the latest version — what clients should read.
     """
-    return json.dumps(_listing_page("codices", "")[0])
+    return _listing_page("codices", "")[0]
 
 
 @query
@@ -1457,7 +1467,7 @@ def list_codices_page(args: text) -> text:
     """A page of list_codices. Args (JSON): {"after": str} (a codex_id, or "" for the first page).
     Returns JSON: {"items": [as list_codices], "next": str|null}: "next" is the "after" of the next page."""
     items, after = _listing_page("codices", _after_of(args))
-    return json.dumps({"items": items, "next": after})
+    return f'{{"items": {items}, "next": {json.dumps(after)}}}'
 
 
 @query
@@ -2663,7 +2673,7 @@ def _handle_http(req: dict) -> dict:
         headers = [("Access-Control-Expose-Headers", "X-Next-After")]
         if after is not None:
             headers.append(("X-Next-After", _percent_encode(after)))
-        return _http_response(200, json.dumps(items).encode("utf-8"), "application/json", headers)
+        return _http_response(200, items.encode("utf-8"), "application/json", headers)
 
     found = _namespace_of(path.rstrip("/"))
     refused = (json.dumps({"error": f"Not found: {path}"}) if found is None

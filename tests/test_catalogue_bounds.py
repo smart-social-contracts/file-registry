@@ -144,6 +144,15 @@ class TestOneRecordPerPackage(CatalogueCase):
         self.assertEqual(shown[0], "pkg011")
         self.assertEqual(built, shown + [self.ids[self.ids.index(shown[-1]) + 1]])  # and the one that did not fit
 
+    def test_a_page_puts_in_the_listed_fields_as_they_are_kept(self):
+        stored = _mod._catalog_path("extensions", "pkg003", "v", "1.0.0.json")
+        with open(stored, "w") as f:
+            f.write('{"name": "as kept",   "spacing":"too"}')
+        with mock.patch.object(_mod, "_manifest_summary", side_effect=AssertionError("summarised again")):
+            text = _mod.list_extensions()
+        self.assertIn('"manifest": {"name": "as kept",   "spacing":"too"}', text)
+        self.assertEqual([e["ext_id"] for e in json.loads(text)], self.ids)
+
     def test_a_manifest_write_touches_only_its_own_packages_record(self):
         root = os.path.join(_mod.REGISTRY_DIR, "_catalog")
         before = {os.path.join(d, f): os.path.getmtime(os.path.join(d, f))
