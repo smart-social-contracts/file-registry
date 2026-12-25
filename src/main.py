@@ -485,11 +485,13 @@ def _limit_refusal(what: str, used: int, cap: int, unit: str, remedy: str) -> st
     return json.dumps({"error": f"{what} would be {used:,} {unit}; the limit is {cap:,}: {remedy}"})
 
 
-def _make_room(namespace: str, path: str, meta: dict, new_size: int, caller_str: str) -> tuple:
+def _make_room(namespace: str, path: str, meta: dict, new_size: int, caller_str: str, finishing: str = "") -> tuple:
     """Before ``path`` of ``namespace`` is written with ``new_size`` bytes by ``caller_str``: ``(refusal, keep)``.
     ``refusal`` is a JSON refusal when the namespace's caps or the writer's limit do not allow the write (else None),
     ``keep`` whether the version it replaces is to be kept as a copy. Old copies go, oldest first and the replaced
-    version last, before a write is refused: only the current files alone refuse it. A controller is not limited."""
+    version last, before a write is refused: only the current files alone refuse it. The writer's limit counts their
+    chunked uploads in progress too, but the one ``finishing`` (its staging key), whose bytes are ``new_size``. A
+    controller is not limited."""
     if ic.is_controller(ic.caller()):
         return None, True
     files_cap, bytes_cap, kind = _namespace_caps(namespace)
@@ -520,10 +522,14 @@ def _make_room(namespace: str, path: str, meta: dict, new_size: int, caller_str:
         changes[writer] = changes.get(writer, 0) - int(h.get("size", 0) or 0)
     limit = _publisher_limit(caller_str)
     if limit is not None:
-        after = int(_publisher_bytes().get(caller_str, 0)) + new_size + changes.get(caller_str, 0)
+        uploading = _unfinished_bytes(caller_str, finishing)
+        after = int(_publisher_bytes().get(caller_str, 0)) + uploading + new_size + changes.get(caller_str, 0)
         if after > limit[1]:
-            return _limit_refusal("the bytes you have published", after, limit[1], "bytes",
-                                  "delete files you no longer need, or ask the registry's operator for a higher limit"), True
+            what = "the bytes you have published and are uploading" if uploading else "the bytes you have published"
+            remedy = ("finish or abandon uploads in progress, delete files you no longer need, or ask the registry's "
+                      "operator for a higher limit") if uploading else \
+                "delete files you no longer need, or ask the registry's operator for a higher limit"
+            return _limit_refusal(what, after, limit[1], "bytes", remedy), True
     keep = True
     for updated, p, h in drop:
         if updated is None:
@@ -2351,7 +2357,7 @@ def finalize_chunked_file(args: text) -> text:
         meta = _load_meta(namespace)
         refused = _index_refusal(namespace, meta, path, st["content_type"] or _guess_content_type(path))
     if not refused:
-        refused, keep = _make_room(namespace, path, meta, st["size"], caller_str)
+        refused, keep = _make_room(namespace, path, meta, st["size"], caller_str, finishing=key)
     if refused:
         _drop_staging(key)
         return refused
