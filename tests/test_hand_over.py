@@ -62,22 +62,31 @@ class TestAPackageChangesHands(HandOverCase):
                                                                     "principal": BOB}))).get("ok"))
         self.assertEqual(_load_meta("ext/pkg/1.0.0")["files"]["manifest.json"]["by"], ALICE)  # files stay credited
 
-    def test_the_former_owner_can_do_nothing_under_the_root(self):
+    def begin_an_upload_then_hand_over(self):
         _mock_ic.set_caller(ALICE)
         json.loads(_mod.store_file_chunk(json.dumps({  # an upload begun before the hand-over
             "namespace": "ext/pkg/1.1.0", "path": "frontend/big.js", "chunk_index": 0, "total_chunks": 2,
             "data_b64": base64.b64encode(b"half").decode()})))
         self.assertTrue(self.hand_over().get("ok"))
-        self.assertIn("Unauthorized", self.write(ALICE, "ext/pkg/1.0.0", "frontend/x.js", b"x")["error"])
         _mock_ic.set_caller(ALICE)
+
+    def test_the_former_owner_can_no_longer_store_under_the_root(self):
+        self.begin_an_upload_then_hand_over()
+        self.assertIn("Unauthorized", self.write(ALICE, "ext/pkg/1.0.0", "frontend/x.js", b"x")["error"])
+
+    def test_the_former_owner_can_no_longer_delete_under_the_root(self):
+        self.begin_an_upload_then_hand_over()
         self.assertIn("Unauthorized", json.loads(_mod.delete_file(json.dumps(
             {"namespace": "ext/pkg/1.0.0", "path": "manifest.json"})))["error"])
+
+    def test_the_former_owner_can_no_longer_finish_an_earlier_upload(self):
+        self.begin_an_upload_then_hand_over()
+        self.assertEqual(_mod._load_json(_mod._uploads_file(), {}), {})  # its staging is gone
         self.assertIn("Unauthorized", json.loads(_mod.store_file_chunk(json.dumps({
             "namespace": "ext/pkg/1.1.0", "path": "frontend/big.js", "chunk_index": 1, "total_chunks": 2,
             "data_b64": base64.b64encode(b"half").decode()})))["error"])
         self.assertIn("Unauthorized", json.loads(_mod.finalize_chunked_file(json.dumps(
             {"namespace": "ext/pkg/1.1.0", "path": "frontend/big.js"})))["error"])
-        self.assertEqual(_mod._load_json(_mod._uploads_file(), {}), {})  # its staging is gone
 
     def test_an_approved_version_stays_approved_and_installable(self):
         _mock_ic.set_caller("approver-principal")
