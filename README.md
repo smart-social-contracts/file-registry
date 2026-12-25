@@ -264,7 +264,8 @@ says what it has and may have; `set_publisher_limit` changes that for one princi
 A chunked upload numbers its chunks 0 to `total_chunks - 1` and sends them at most 8 ahead of the next one expected;
 one that is over a namespace's or its publisher's bytes is refused as its chunks come in, a publisher's unfinished
 uploads counting with what it has published, in `store_file` and `finalize_chunked_file` too. An uploader that is not a controller has at most 32 uploads in progress.
-An upload not finished in a day is removed with its staged chunks.
+An upload not finished in a day, or cut short by an upgrade, is removed with its staged chunks by the next chunk
+calls, at most 8 uploads and 80 staged files a call.
 
 Every refusal says which limit, how much is used, and what to do.
 

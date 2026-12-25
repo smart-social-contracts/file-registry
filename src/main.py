@@ -2159,24 +2159,39 @@ def _drop_staging(key: str) -> None:
         _save_json(_uploads_file(), uploads)
 
 
+# What one sweep does at most, so that it stays a small part of the message that runs it however many uploads were left
+# unfinished: the uploads it forgets, and the staged files it removes. The next chunk call goes on.
+SWEEP_UPLOADS_MAX = 8
+SWEEP_FILES_MAX = SWEEP_UPLOADS_MAX * (CHUNK_WINDOW + 2)
+
+
 def _sweep_staging() -> None:
     """Remove chunked uploads started more than a day ago and never finished, and staging no upload in progress
-    can use (an upgrade clears the uploads in progress, so their staging cannot be continued)."""
+    can use (an upgrade clears the uploads in progress, so their staging cannot be continued): at most
+    SWEEP_UPLOADS_MAX uploads and SWEEP_FILES_MAX files a message, oldest first, writing the uploads' record once."""
     uploads = _load_json(_uploads_file(), {})
     now = ic.time()
-    for key, record in list(uploads.items()):
-        # One the heap no longer knows was cut short by an upgrade: it cannot be continued.
-        if now - int(record.get("started", 0) or 0) > STAGING_MAX_AGE or key not in _active_uploads:
-            _drop_staging(key)
-    known = set(_load_json(_uploads_file(), {})) | set(_active_uploads)
+    # One the heap no longer knows was cut short by an upgrade: it cannot be continued.
+    stale = [key for key, record in uploads.items()
+             if key not in _active_uploads or now - int((record or {}).get("started", 0) or 0) > STAGING_MAX_AGE]
+    for key in stale[:SWEEP_UPLOADS_MAX]:
+        _active_uploads.pop(key, None)
+        uploads.pop(key, None)
+    if stale:
+        _save_json(_uploads_file(), uploads)
+    known = set(uploads) | set(_active_uploads)
     try:
         names = os.listdir(CHUNKS_DIR)
     except FileNotFoundError:
         return
+    removed = 0
     for name in names:
+        if removed >= SWEEP_FILES_MAX:
+            break
         if name != "_uploads.json" and name.split("_", 1)[0] not in known:
             try:
                 os.remove(os.path.join(CHUNKS_DIR, name))
+                removed += 1
             except (FileNotFoundError, IsADirectoryError):
                 pass
 
