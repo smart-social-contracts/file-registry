@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { browser } from '$app/environment';
   import { page } from '$app/stores';
   import { goto } from '$app/navigation';
   import {
@@ -10,6 +10,9 @@
   import { isAuthenticated, principal } from '$lib/auth';
   import { toasts } from '$lib/stores/toast';
   import ConfirmModal from '$lib/components/ConfirmModal.svelte';
+
+  /** A file path as a link's path: each part encoded, so that no part can read as another place. */
+  const encodePath = (path: string) => String(path).split('/').map(encodeURIComponent).join('/');
 
   $: namespace = decodeURIComponent($page.params.namespace);
 
@@ -30,32 +33,40 @@
   let confirmMessage = '';
   let confirmAction: (() => void) | null = null;
 
+  // The namespace whose files are on the page: the one the list was loaded for. Uploads and deletes act on it, so a
+  // move to another namespace's page never acts there with the list of the one before.
+  let shown = '';
+
   $: filtered = files.filter((f) =>
-    f.path.toLowerCase().includes(search.toLowerCase()) ||
-    f.content_type.toLowerCase().includes(search.toLowerCase()),
+    String(f.path ?? '').toLowerCase().includes(search.toLowerCase()) ||
+    String(f.content_type ?? '').toLowerCase().includes(search.toLowerCase()),
   );
 
-  async function load() {
+  // Loaded again whenever the namespace in the URL changes, not only on the first visit.
+  $: if (browser) load(namespace);
+
+  async function load(ns: string = namespace) {
+    files = [];
+    acl = {};
+    shown = '';
     loading = true;
     error = '';
     try {
-      [files, acl] = await Promise.all([
-        listFiles(namespace),
-        getAcl(),
-      ]);
+      const [listed, listedAcl] = await Promise.all([listFiles(ns), getAcl()]);
+      if (ns !== namespace) return; // the page moved on meanwhile
+      [files, acl, shown] = [listed, listedAcl, ns];
     } catch (e: any) {
-      error = e.message;
+      if (ns === namespace) error = e.message;
     } finally {
-      loading = false;
+      if (ns === namespace) loading = false;
     }
   }
-
-  onMount(load);
 
   async function handleFileUpload(e: Event & { dataTransfer?: DataTransfer }) {
     const target = e.target as HTMLInputElement | null;
     const fileList = target?.files ?? (e as any).dataTransfer?.files;
-    if (!fileList?.length) return;
+    if (!fileList?.length || !shown) return;
+    const ns = shown;
     uploading = true;
     error = '';
     for (const file of fileList) {
@@ -63,7 +74,7 @@
         uploadProgress = { current: 0, total: 1, filename: file.name };
         const buf = await file.arrayBuffer();
         const ct = guessContentType(file.name);
-        await uploadFile(namespace, file.name, buf, ct, (c, t) => {
+        await uploadFile(ns, file.name, buf, ct, (c, t) => {
           uploadProgress = { current: c, total: t, filename: file.name };
         });
         toasts.success(`Uploaded ${file.name}`);
@@ -77,11 +88,13 @@
   }
 
   function askDeleteFile(path: string) {
+    if (!shown) return;
+    const ns = shown;
     confirmTitle = 'Delete file';
-    confirmMessage = `Are you sure you want to delete "${path}"? This will remove the file and all its version history.`;
+    confirmMessage = `Are you sure you want to delete "${path}" from namespace "${ns}"? This will remove the file and all its version history.`;
     confirmAction = async () => {
       try {
-        await deleteFile(namespace, path);
+        await deleteFile(ns, path);
         toasts.success(`Deleted ${path}`);
         await load();
       } catch (e: any) {
@@ -92,12 +105,14 @@
   }
 
   function askDeleteNamespace() {
+    if (!shown) return;
+    const ns = shown;
     confirmTitle = 'Delete namespace';
-    confirmMessage = `Delete entire namespace "${namespace}" and ALL its files? This cannot be undone.`;
+    confirmMessage = `Delete entire namespace "${ns}" and ALL its files? This cannot be undone.`;
     confirmAction = async () => {
       try {
-        await deleteNamespace(namespace);
-        toasts.success(`Deleted namespace ${namespace}`);
+        await deleteNamespace(ns);
+        toasts.success(`Deleted namespace ${ns}`);
         goto('/');
       } catch (e: any) {
         toasts.error(e.message);
@@ -109,7 +124,8 @@
   async function handleGrant() {
     aclError = '';
     try {
-      await grantPublish(namespace, newPrincipal.trim());
+      if (!shown) return;
+      await grantPublish(shown, newPrincipal.trim());
       toasts.success('Publisher access granted');
       newPrincipal = '';
       acl = await getAcl();
@@ -127,7 +143,8 @@
 
   async function handleRevoke(p: string) {
     try {
-      await revokePublish(namespace, p);
+      if (!shown) return;
+      await revokePublish(shown, p);
       toasts.success('Publisher access revoked');
       acl = await getAcl();
     } catch (e: any) {
@@ -136,7 +153,7 @@
   }
 
   function copyUrl(path: string) {
-    const url = fileUrl(namespace, path);
+    const url = fileUrl(shown, path);
     navigator.clipboard.writeText(url);
     copiedPath = path;
     toasts.info('URL copied to clipboard');
@@ -148,7 +165,7 @@
   function onDragLeave() { dragOver = false; }
   function onDrop(e: DragEvent) { e.preventDefault(); dragOver = false; handleFileUpload(e); }
 
-  $: nsAcl = acl[namespace] ?? [];
+  $: nsAcl = acl[shown] ?? [];
 </script>
 
 <svelte:head><title>{namespace} — IC File Registry</title></svelte:head>
@@ -348,7 +365,7 @@
               <tr class="border-b border-primary-100 hover:bg-primary-50/50 transition-colors">
                 <td class="px-4 py-3">
                   <a
-                    href="/{encodeURIComponent(namespace)}/{file.path}"
+                    href="/{encodeURIComponent(shown)}/{encodePath(file.path)}"
                     class="font-mono text-xs text-primary-700 hover:text-primary-900 hover:underline transition-colors"
                   >
                     {file.path}
@@ -360,7 +377,7 @@
                 <td class="px-4 py-3">
                   <div class="flex items-center justify-end gap-1">
                     <a
-                      href="/{encodeURIComponent(namespace)}/{file.path}"
+                      href="/{encodeURIComponent(shown)}/{encodePath(file.path)}"
                       class="btn-icon p-1.5"
                       title="View file"
                     >

@@ -1,0 +1,17 @@
+[
+    {
+        "match": "**/*",
+
+        // Disabled, as on the gos-as-a-service portal: the "standard" policy certifies a header set that
+        // custom-domain gateways failed to verify. The headers below are certified instead.
+        "security_policy": "disabled",
+
+        "headers": {
+            // No other site may show this page in a frame: its buttons upload and delete with the signed-in
+            // user's account.
+            "Content-Security-Policy": "frame-ancestors 'none'",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "same-origin",
+        },
+    },
+]
