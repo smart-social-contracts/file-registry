@@ -42,6 +42,7 @@ PRINCIPALS = {
 }
 TARGET = "ext/pkg/1.0.0"
 OTHER = "ext/other/1.0.0"
+NEW_OWNER = "2eqns-rmzes-7npxw-dxpw2-qdy2s-mw6ix-svdo2-oya7o-a6ldc-sqgwh-bqe"  # a principal in canonical text
 
 
 # -- the canister, loaded as a plain module ----------------------------------------------------------------------------
@@ -295,6 +296,8 @@ CALLS = {
         _j(namespace="ext/pkg/2.0.0", principal=PRINCIPALS["publisher"]))),
     "set_namespace_approval": (None, lambda: main.set_namespace_approval(_j(namespace=TARGET, status="rejected"))),
     "revoke_publish": (None, lambda: main.revoke_publish(_j(namespace=TARGET, principal=PRINCIPALS["publisher"]))),
+    "hand_over_package": (None, lambda: main.hand_over_package(
+        _j(root="ext/pkg", **{"from": PRINCIPALS["publisher"], "to": NEW_OWNER}))),
     "get_publisher_usage": (None, lambda: main.get_publisher_usage(_j(principal=PRINCIPALS["publisher"]))),
     "set_publisher_limit": (None, lambda: main.set_publisher_limit(
         _j(principal=PRINCIPALS["publisher"], namespaces=300, bytes=200_000_000))),

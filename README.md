@@ -85,6 +85,8 @@ that package only.
 |---|---|---|
 | `grant_publish(args)` | `{namespace, principal}` | Grant upload access. A principal on the `_granters` ACL (a marketplace) may grant only `<kind>/<id>[/<sub>]/<version>` namespaces (`kind` ext, codex or assistant; semver version), and only to a principal that already publishes every namespace under `<kind>/<id>/` (for `ext` and `codex`, under `ext/<id>/` and `codex/<id>/` both: a codex is listed from either) |
 
+| `hand_over_package(args)` | `{root, from, to}` | Hand a package from one publisher to another (a listing that changes hands): every namespace under `root` (`<kind>/<id>`; `ext/<id>` and `codex/<id>` are one package) must be published by `from`, by its own list (a `*` grant moves nothing). Then, all at once, `to` takes `from`'s place in each namespace's list and becomes the owner of each namespace `from` owned (they count toward `to`'s limit), and `from`'s uploads under the root are dropped: `from` can no longer store, delete or finish an upload there. Files and kept copies stay credited to whoever wrote them, and approvals stay. Answers the namespaces handed over (none when nothing is published yet); refused, with nothing changed, for a malformed root, a `to` that is not a principal in canonical text (or anonymous, `*`, a name of the registry's, or `from`), a namespace under the root that is not `from`'s, or a `to` that would pass its namespace limit |
+
 A controller makes a canister a granter with `grant_publish {"namespace": "_granters", "principal": "<canister id>"}`.
 
 ### Approver or controller

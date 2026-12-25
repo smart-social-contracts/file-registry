@@ -19,6 +19,7 @@ Storage layout (persistent filesystem, survives upgrades):
 """
 
 import base64
+import binascii
 import hashlib
 import json
 import os
@@ -2214,6 +2215,103 @@ def revoke_publish(args: text) -> text:
         _save_acl(acl)
 
     return json.dumps({"ok": True, "namespace": namespace, "principal": principal})
+
+
+def _canonical_principal(text) -> bool:
+    """Whether ``text`` is a principal in its canonical text form: the base32 of a CRC-32 and at most 29 bytes, in
+    groups of five lowercase letters and digits joined by dashes."""
+    if not isinstance(text, str) or not text or len(text) > 63:
+        return False
+    raw = text.replace("-", "")
+    if raw != raw.lower():
+        return False
+    try:
+        data = base64.b32decode(raw.upper() + "=" * (-len(raw) % 8))
+    except (ValueError, binascii.Error):
+        return False
+    if not 4 <= len(data) <= 33 or int.from_bytes(data[:4], "big") != binascii.crc32(data[4:]) & 0xFFFFFFFF:
+        return False
+    encoded = base64.b32encode(data).decode("ascii").lower().rstrip("=")
+    return "-".join(encoded[k:k + 5] for k in range(0, len(encoded), 5)) == text
+
+
+def _namespace_limit_of(principal: str):
+    """How many namespaces ``principal`` may own, or None when no limit applies (a principal on "*")."""
+    if principal in _acl_read().get(WILDCARD_NAMESPACE, []):
+        return None
+    own = _load_json(_registry_file("_publisher_limits.json"), {}).get(principal) or {}
+    return int(own.get("namespaces", PUBLISHER_NAMESPACES_MAX))
+
+
+@update
+def hand_over_package(args: text) -> text:
+    """Hand a package from one publisher to another: a controller or a principal on ``_granters`` (the marketplace,
+    when a listing changes hands).
+
+    Args (JSON): {"root": "<kind>/<id>", "from": P, "to": Q}. ``root`` is a package's root, exactly ``<kind>/<id>``
+    with kind ext, codex or assistant; ``ext/<id>`` and ``codex/<id>`` are one package, as for grants. Every namespace
+    under the root (``<root>`` itself and ``<root>/...``) must be published by P, by its own list: a "*" grant is not
+    a namespace's own and moves nothing. Then, all at once: Q takes P's place in each namespace's list, Q becomes the
+    owner of each namespace P owned (so they count toward Q's limit of namespaces, not P's), and P's chunked uploads
+    under the root are dropped. P can then neither store, delete nor finish an upload there. Files and their kept
+    copies stay credited to whoever wrote them, and approvals stay as they are, since no file changes.
+
+    Returns {"ok": true, "root", "from", "to", "namespaces": [handed over]}; an empty list when nothing is published
+    under the root yet. Refused, with nothing changed, for a malformed root, a Q that is not a principal in canonical
+    text (or is anonymous, "*", a name of the registry's or P itself), a namespace under the root that is not P's, or
+    when Q would own more namespaces than its limit.
+    """
+    caller = ic.caller().to_str()
+    if not ic.is_controller(ic.caller()) and caller not in _acl_read().get(GRANTERS_NAMESPACE, []):
+        return json.dumps({"error": "Unauthorized: caller is not a controller or a granter"})
+    params = json.loads(args)
+    root, giver, taker = params.get("root"), params.get("from"), params.get("to")
+    parts = root.split("/") if isinstance(root, str) else []
+    if len(parts) != 2 or parts[0] not in DELEGABLE_KINDS or not _is_id_segment(parts[1]):
+        return json.dumps({"error": "root must be exactly <kind>/<id> (kind one of "
+                                    f"{', '.join(DELEGABLE_KINDS)}), a package's root"})
+    if not isinstance(giver, str) or not giver:
+        return json.dumps({"error": "from must be the principal the package is handed over from"})
+    if (not isinstance(taker, str) or taker == WILDCARD_NAMESPACE or taker.startswith("_")
+            or taker == ANONYMOUS_PRINCIPAL or not _canonical_principal(taker)):
+        return json.dumps({"error": "to must be a principal in its canonical text form, not anonymous, \"*\" or a "
+                                    "name of the registry's"})
+    if taker == giver:
+        return json.dumps({"error": "from and to are the same principal"})
+
+    # Check everything first: then write it all, or nothing
+    kinds = PACKAGE_KINDS if parts[0] in PACKAGE_KINDS else (parts[0],)
+    roots = [f"{kind}/{parts[1]}" for kind in kinds]
+    acl, namespaces = _load_acl(), _load_namespaces()
+    under = sorted(ns for ns in set(namespaces) | set(acl)
+                   if any(ns == r or ns.startswith(r + "/") for r in roots))
+    not_givers = [ns for ns in under if giver not in acl.get(ns, [])]
+    if not_givers:
+        return json.dumps({"error": f"'{not_givers[0]}' under {root} is not published by {giver}: only a package "
+                                    "whose every namespace the giver publishes can be handed over"})
+    owned = [ns for ns in under if namespaces.get(ns, {}).get("owner") == giver]
+    limit = _namespace_limit_of(taker)
+    if limit is not None and owned:
+        would_own = sum(1 for info in namespaces.values() if info.get("owner") == taker) + len(owned)
+        if would_own > limit:
+            return _limit_refusal(f"the namespaces {taker} owns, with this package's,", would_own, limit, "namespaces",
+                                  "the registry's operator raises its limit first (set_publisher_limit)")
+
+    for ns in under:
+        acl[ns] = [taker if x == giver else x for x in acl[ns]]
+        acl[ns] = [x for k, x in enumerate(acl[ns]) if x not in acl[ns][:k]]  # once each
+    for ns in owned:
+        namespaces[ns]["owner"] = taker
+    if under:
+        _save_acl(acl)
+    if owned:
+        _save_namespaces(namespaces)
+    uploads = _load_json(_uploads_file(), {})
+    for key, record in list(uploads.items()):
+        ns = (record or {}).get("namespace", "")
+        if (record or {}).get("by") == giver and any(ns == r or ns.startswith(r + "/") for r in roots):
+            _drop_staging(key)
+    return json.dumps({"ok": True, "root": root, "from": giver, "to": taker, "namespaces": under})
 
 
 # ---------------------------------------------------------------------------

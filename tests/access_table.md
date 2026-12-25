@@ -54,6 +54,7 @@ same method with other arguments.
 | grant_publish | refused | refused | refused | refused | refused | allowed | refused | refused | allowed | a granter, for a version namespace of a package the grantee publishes |
 | set_namespace_approval | refused | refused | refused | refused | refused | refused | allowed | refused | allowed | an approver, naming the package digest the reviewer saw; a controller may leave the digest out, and its record names the controller, whom realms do not trust by default |
 | revoke_publish | refused | refused | refused | refused | refused | refused | refused | refused | allowed | controller only |
+| hand_over_package | refused | refused | refused | refused | refused | allowed | refused | refused | allowed | a granter or a controller: the publisher's package `ext/pkg` to another principal |
 | set_publisher_limit | refused | refused | refused | refused | refused | refused | refused | refused | allowed | controller only: one publisher's namespaces and bytes |
 | get_publisher_usage | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | public: what a publisher has and may have |
 | store_file_chunk | refused | refused | allowed | refused | allowed | refused | refused | refused | allowed | publisher or controller |
