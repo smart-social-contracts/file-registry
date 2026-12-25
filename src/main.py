@@ -580,32 +580,56 @@ def _upload_refusal(namespace: str, path: str, size: int, caller_str: str) -> st
 
 
 # What the listing routes read, kept as writes happen so that a paid GET does not walk every namespace: a namespace's
-# file count and bytes in its _namespaces.json entry, and the manifests of ext/ and codex/ namespaces in _catalog.json.
-# A namespace stored before these were kept has no "file_count" yet: after an upgrade a timer indexes INDEX_BATCH of
-# them at a time, a write indexes the one it touches first, and until then a listing reads that one as before.
+# file count and bytes in its _namespaces.json entry, and one catalogue record per package (below). A namespace stored
+# before these were kept has no "file_count" yet: after an upgrade a timer indexes INDEX_BATCH of them at a time (which
+# writes their catalogue records), and a write indexes the one it touches first.
+#
+# The catalogue: one record per package, so that a listing page reads only the packages it shows and a manifest write
+# only its own package's record, however many packages there are.
+#   _catalog/extensions/<id>/versions.json   {version: true}, the versions of ext/<id>/ that hold a manifest.json
+#   _catalog/extensions/<id>/v/<version>.json the listed fields of that version's manifest (_manifest_summary)
+#   _catalog/codices/<id>/versions.json      {"ext:<version>" | "codex:<version>": true}: ext/<id>/<version> whose
+#                                             manifest says "kind": "codex", and legacy codex/<id>/<version>
+# <id> is the package's id with "%" and "/" percent-encoded (an id may have parts: ext/<id>/<sub>/<version>); listings
+# show the ids of one part only, as before. A registry that kept the whole catalogue in one _catalog.json has its
+# records written after the upgrade, CATALOG_BATCH namespaces a timer tick (_catalog_migrate).
 
-def _catalog_manifests() -> dict:
-    return _load_json(_registry_file("_catalog.json"), {}).get("manifests", {})
+CATALOG_BATCH = 25
+# A listed manifest as JSON, as it is kept and sent: the listing entry of a package is this, its id, its latest version
+# and its list of versions.
+SUMMARY_BYTES_MAX = 1536
+# The listed fields, each at most so many bytes as JSON, in the order they are given up when the whole is still over
+# SUMMARY_BYTES_MAX (the last first): what the realm's package pages and the marketplace read from a listing.
+_LISTED_TEXT = (("name", 96), ("version", 40), ("kind", 16), ("url_path", 96), ("icon", 32), ("sidebar_label", 64),
+                ("author", 64), ("license", 40), ("short_description", 200), ("description", 480),
+                ("repository", 160), ("doc_url", 160))
+_LISTED_CATEGORIES, _LISTED_CATEGORY_BYTES = 8, 40
 
 
-# The manifest fields a listing shows, each bounded: what the realm's package pages and the marketplace read from
-# list_extensions (a package's whole manifest is get_extension_manifest's). Text is cut at its bound.
-_LISTED_TEXT = {"name": 128, "version": 64, "kind": 32, "author": 128, "icon": 64, "sidebar_label": 128,
-                "short_description": 280, "description": 1000, "repository": 512, "doc_url": 512, "license": 64,
-                "url_path": 256}
-_LISTED_CATEGORIES, _LISTED_CATEGORY_CHARS = 16, 64
+def _json_cut(value: str, budget: int) -> str:
+    """The longest start of ``value`` whose JSON is at most ``budget`` bytes."""
+    if len(json.dumps(value)) <= budget:
+        return value
+    low, high = 0, len(value)
+    while low < high:  # the longest prefix that fits
+        mid = (low + high + 1) // 2
+        if len(json.dumps(value[:mid])) <= budget:
+            low = mid
+        else:
+            high = mid - 1
+    return value[:low]
 
 
 def _manifest_summary(manifest) -> dict:
-    """The fields of ``manifest`` a listing shows, bounded (_LISTED_TEXT); others are left out."""
+    """The fields of ``manifest`` a listing shows, at most SUMMARY_BYTES_MAX bytes as JSON; others are left out."""
     if not isinstance(manifest, dict):
         return {}
     summary = {}
-    for key, bound in _LISTED_TEXT.items():
+    for key, budget in _LISTED_TEXT:
         value = manifest.get(key)
         if isinstance(value, str):
-            summary[key] = value[:bound]
-        elif value is None and key in manifest and key == "url_path":
+            summary[key] = _json_cut(value, budget)
+        elif value is None and key == "url_path" and key in manifest:
             summary[key] = None  # a page-less extension says so
     if isinstance(manifest.get("show_in_sidebar"), bool):
         summary["show_in_sidebar"] = manifest["show_in_sidebar"]
@@ -614,44 +638,208 @@ def _manifest_summary(manifest) -> dict:
         summary["price_e8s"] = price
     categories = manifest.get("categories")
     if isinstance(categories, list):
-        summary["categories"] = [c[:_LISTED_CATEGORY_CHARS] for c in categories if isinstance(c, str)][
+        summary["categories"] = [_json_cut(c, _LISTED_CATEGORY_BYTES) for c in categories if isinstance(c, str)][
             :_LISTED_CATEGORIES]
+    for key in ["categories"] + [k for k, _ in reversed(_LISTED_TEXT)]:
+        if len(json.dumps(summary)) <= SUMMARY_BYTES_MAX:
+            break
+        summary.pop(key, None)
     return summary
 
 
-def _page(entries: list, key: str, after: str) -> tuple:
-    """``(page, next)``: of ``entries`` (sorted by ``key``), those after ``after``, as many as fit in LISTING_BYTES_MAX
-    bytes of JSON (one at least), and the ``after`` that gives the next page, or None when there is none."""
-    budget = LISTING_BYTES_MAX
+def _package_of(namespace: str):
+    """``(kind, id, version)`` of a package version's namespace, ``ext/<id>/<version>`` or ``codex/<id>/<version>``
+    (``<id>`` may have parts), else None."""
+    for kind, prefix in (("ext", NS_PREFIX_EXT), ("codex", NS_PREFIX_CODEX)):
+        if namespace.startswith(prefix) and "/" in namespace[len(prefix):]:
+            package, version = namespace[len(prefix):].rsplit("/", 1)
+            if package and version:
+                return kind, package, version
+    return None
+
+
+def _catalog_name(package: str) -> str:
+    return package.replace("%", "%25").replace("/", "%2F")
+
+
+def _catalog_package(name: str) -> str:
+    return name.replace("%2F", "/").replace("%25", "%")
+
+
+def _keepable_name(value: str) -> bool:
+    """Whether ``value`` can name a file of the catalogue."""
+    return (bool(value) and value not in (".", "..") and "\0" not in value and "/" not in value
+            and len(value.encode("utf-8", "surrogatepass")) <= PART_BYTES_MAX)
+
+
+def _catalog_path(listing: str, package: str, *parts: str) -> str:
+    return os.path.join(REGISTRY_DIR, "_catalog", listing, _catalog_name(package), *parts)
+
+
+def _catalog_versions(listing: str, package: str) -> dict:
+    if not _keepable_name(_catalog_name(package)):
+        return {}
+    versions = _load_json(_catalog_path(listing, package, "versions.json"), {})
+    return versions if isinstance(versions, dict) else {}
+
+
+def _save_catalog_versions(listing: str, package: str, versions: dict) -> None:
+    path = _catalog_path(listing, package, "versions.json")
+    if versions:
+        _save_json(path, versions)
+        return
+    for gone in (path,):
+        try:
+            os.remove(gone)
+        except FileNotFoundError:
+            pass
+    for folder in (_catalog_path(listing, package, "v"), _catalog_path(listing, package)):
+        try:
+            os.rmdir(folder)
+        except OSError:
+            pass
+
+
+def _catalog_update(namespace: str) -> None:
+    """Keep the catalogue records of ``namespace``, a package version, as its manifest.json now is (gone with it)."""
+    package = _package_of(namespace)
+    if package is None:
+        return
+    kind, name, version = package
+    if not (_keepable_name(_catalog_name(name)) and _keepable_name(version + ".json")):
+        return  # a name the catalogue cannot keep (stored before names were bounded): not listed
+    manifest = _read_manifest(namespace) if _registered(namespace) else None
+    if kind == "ext":
+        versions = _catalog_versions("extensions", name)
+        summary = _catalog_path("extensions", name, "v", version + ".json")
+        if manifest is None:
+            versions.pop(version, None)
+            try:
+                os.remove(summary)
+            except FileNotFoundError:
+                pass
+        else:
+            versions[version] = True
+            _save_json(summary, _manifest_summary(manifest))
+        _save_catalog_versions("extensions", name, versions)
+    codex = manifest is not None and (kind == "codex" or manifest.get("kind") == "codex")
+    versions = _catalog_versions("codices", name)
+    key = f"{kind}:{version}"
+    if codex != (key in versions):
+        if codex:
+            versions[key] = True
+        else:
+            versions.pop(key, None)
+        _save_catalog_versions("codices", name, versions)
+
+
+def _catalog_pending_file() -> str:
+    return os.path.join(REGISTRY_DIR, "_catalog", "_pending.json")
+
+
+def _start_catalog_migration() -> None:
+    """After an upgrade from a registry that kept its whole catalogue in one _catalog.json: list the package
+    namespaces whose records are to be written (the old file is not read), and remove it."""
+    old = _registry_file("_catalog.json")
+    if not os.path.exists(old):
+        return
+    _save_json(_catalog_pending_file(), sorted(ns for ns in _load_namespaces() if _package_of(ns)))
+    os.remove(old)
+
+
+def _catalog_migrate(batch: int = CATALOG_BATCH) -> int:
+    """Write the catalogue records of up to ``batch`` package namespaces still to be carried over; returns how many
+    are left."""
+    pending = _load_json(_catalog_pending_file(), [])
+    if not pending:
+        return 0
+    for namespace in pending[:batch]:
+        _catalog_update(namespace)
+    rest = pending[batch:]
+    if rest:
+        _save_json(_catalog_pending_file(), rest)
+    else:
+        os.remove(_catalog_pending_file())
+    return len(rest)
+
+
+def _catalog_ids(listing: str) -> list:
+    """The ids of the packages a listing shows, sorted: those of one part."""
+    try:
+        names = os.listdir(os.path.join(REGISTRY_DIR, "_catalog", listing))
+    except FileNotFoundError:
+        return []
+    return sorted(p for p in (_catalog_package(n) for n in names) if "/" not in p)
+
+
+def _extension_entry(package: str):
+    versions = sorted(_catalog_versions("extensions", package), key=_parse_semver)
+    if not versions:
+        return None
+    latest = versions[-1]
+    manifest = _load_json(_catalog_path("extensions", package, "v", latest + ".json"), {})
+    return {"ext_id": package, "versions": versions, "latest": latest, "manifest": manifest}
+
+
+def _codex_entry(package: str):
+    keys = _catalog_versions("codices", package)
+    versions = sorted({k.split(":", 1)[1] for k in keys}, key=_parse_semver)
+    if not versions:
+        return None
+    latest = versions[-1]
+    return {"codex_id": package, "versions": versions, "latest": latest,
+            "namespace_prefix": "ext" if f"ext:{latest}" in keys else "codex"}
+
+
+def _listing_page(listing: str, after: str) -> tuple:
+    """``(page, next)`` of ``listing`` ("extensions" or "codices"): the packages after the id ``after``, by id, as many
+    as fit in LISTING_BYTES_MAX bytes of JSON (one at least), reading only their own records, and the ``after`` that
+    gives the next page, or None when there is none."""
+    key, build = ("ext_id", _extension_entry) if listing == "extensions" else ("codex_id", _codex_entry)
     page, size = [], 2
-    for entry in entries:
-        if after and entry[key] <= after:
+    for package in _catalog_ids(listing):
+        if after and package <= after:
+            continue
+        entry = build(package)
+        if entry is None:
             continue
         cost = len(json.dumps(entry)) + 2
-        if page and size + cost > budget:
+        if page and size + cost > LISTING_BYTES_MAX:
             return page, page[-1][key]
         page.append(entry)
         size += cost
     return page, None
 
 
+def _latest_version(kind: str, package: str) -> str:
+    """The highest version of ``kind``/``package`` that holds a manifest.json ("" for none): from its catalogue record,
+    and for a namespace whose record is not written yet (right after an upgrade) from the namespace itself."""
+    if not isinstance(package, str) or not package:
+        return ""
+    if kind == "ext":
+        versions = set(_catalog_versions("extensions", package))
+    else:
+        versions = {k.split(":", 1)[1] for k in _catalog_versions("codices", package) if k.startswith("codex:")}
+    prefix = f"{kind}/{package}/"
+    pending = set(_load_json(_catalog_pending_file(), []))
+    for namespace, info in _load_namespaces().items():
+        if namespace.startswith(prefix) and (not _indexed(info) or namespace in pending):
+            version = namespace[len(prefix):]
+            if version and "/" not in version and _read_manifest(namespace) is not None:
+                versions.add(version)
+    return sorted(versions, key=_parse_semver)[-1] if versions else ""
+
+
 def _record_namespace(namespace: str, meta, manifest_changed: bool) -> None:
     """Keep what the listings read of ``namespace`` after a write: its counts from its index ``meta`` (None when the
-    namespace is gone), and its manifest when ``manifest_changed``."""
+    namespace is gone), and its catalogue record when ``manifest_changed``."""
     namespaces = _load_namespaces()
     if meta is not None and namespace in namespaces:
         count, current, kept = _usage(meta)
         namespaces[namespace].update(file_count=count, total_bytes=current, kept_bytes=kept)
         _save_namespaces(namespaces)
-    if manifest_changed and namespace.split("/")[0] in ("ext", "codex"):
-        catalog = _load_json(_registry_file("_catalog.json"), {})
-        manifests = catalog.setdefault("manifests", {})
-        manifest = _read_manifest(namespace) if meta is not None else None
-        if manifest is None:
-            manifests.pop(namespace, None)
-        else:
-            manifests[namespace] = _manifest_summary(manifest)
-        _save_json(_registry_file("_catalog.json"), catalog)
+    if manifest_changed:
+        _catalog_update(namespace)
 
 
 def _indexed(info: dict) -> bool:
@@ -684,7 +872,7 @@ def _index_pending(batch: int = INDEX_BATCH) -> int:
 
 def _schedule_index(delay_s: int = 0) -> None:
     def tick():
-        if _index_pending() > 0:
+        if _index_pending() + _catalog_migrate() > 0:
             _schedule_index(1)
 
     ic.set_timer(Duration(delay_s), tick)
@@ -692,8 +880,9 @@ def _schedule_index(delay_s: int = 0) -> None:
 
 @post_upgrade
 def post_upgrade_() -> None:
-    """Nothing stored is changed or refused by an upgrade: the namespaces stored before the quotas are indexed in the
-    background, a few at a time."""
+    """Nothing stored is changed or refused by an upgrade: the namespaces stored before the quotas are indexed, and the
+    catalogue records of a registry that kept one _catalog.json are written, in the background, a few at a time."""
+    _start_catalog_migration()
     _schedule_index(0)
 
 
@@ -811,12 +1000,23 @@ def _content_type_error(content_type) -> str | None:
     return None
 
 
-def _manifest_refusal(namespace: str, path: str, size: int) -> str | None:
-    """A JSON refusal when ``size`` bytes are more than a package's manifest.json may have, else None: what the
-    catalogue, the digest and get_extension_manifest read whole. Everyone is held to it."""
-    if path == "manifest.json" and namespace.split("/")[0] in DELEGABLE_KINDS and size > MANIFEST_BYTES_MAX:
+def _manifest_refusal(namespace: str, path: str, size: int, content: bytes | None = None) -> str | None:
+    """A JSON refusal when a package's manifest.json of ``size`` bytes (``content``, when it is whole) is not one the
+    catalogue, the digest and get_extension_manifest can read, else None: at most MANIFEST_BYTES_MAX bytes, and a JSON
+    object. Everyone is held to it."""
+    if path != "manifest.json" or namespace.split("/")[0] not in DELEGABLE_KINDS:
+        return None
+    if size > MANIFEST_BYTES_MAX:
         return json.dumps({"error": f"a package's manifest.json is at most {MANIFEST_BYTES_MAX:,} bytes; this one "
                                     f"would be {size:,}: keep long texts in files of the package"})
+    if content is not None:
+        try:
+            manifest = json.loads(content.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            manifest = None
+        if not isinstance(manifest, dict):
+            return json.dumps({"error": "a package's manifest.json is a JSON object, in UTF-8, that does not nest too "
+                                        "deep"})
     return None
 
 
@@ -1184,39 +1384,6 @@ def _listed_counts(namespace: str, info: dict) -> tuple:
     return len(files), sum(int(f.get("size", 0) or 0) for f in files.values())
 
 
-def _listed_manifest(namespace: str, namespaces: dict, manifests: dict):
-    """The manifest a listing shows for ``namespace``, bounded: as kept in the catalog (a whole manifest, kept before
-    the catalog kept summaries, is summarised here), or read for one not indexed yet. None: no package."""
-    if _indexed(namespaces.get(namespace, {})):
-        manifest = manifests.get(namespace)
-    else:
-        manifest = _read_manifest(namespace)
-    return None if manifest is None else _manifest_summary(manifest)
-
-
-def _package_versions(namespaces: dict, prefix: str) -> list:
-    """Versions under `prefix` (e.g. "ext/voting/") whose manifest.json exists,
-    sorted by semver ascending."""
-    versions = []
-    manifests = _catalog_manifests()
-    for ns_name in namespaces:
-        if not ns_name.startswith(prefix):
-            continue
-        version = ns_name[len(prefix):]
-        if not version or "/" in version:
-            continue
-        if _listed_manifest(ns_name, namespaces, manifests) is None:
-            continue
-        versions.append(version)
-    versions.sort(key=_parse_semver)
-    return versions
-
-
-def _find_latest_version(namespaces: dict, prefix: str) -> str:
-    versions = _package_versions(namespaces, prefix)
-    return versions[-1] if versions else ""
-
-
 def _split_package_namespace(ns_name: str, prefix: str):
     """"ext/voting/1.2.0" with prefix "ext/" -> ("voting", "1.2.0"); None otherwise."""
     if not ns_name.startswith(prefix):
@@ -1244,39 +1411,15 @@ def list_extensions() -> text:
                     "manifest": dict|null}, ...]
     `manifest` is the latest version's manifest.json, its listed fields only (_manifest_summary).
     """
-    return json.dumps(_page(_extension_entries(), "ext_id", "")[0])
+    return json.dumps(_listing_page("extensions", "")[0])
 
 
 @query
 def list_extensions_page(args: text) -> text:
     """A page of list_extensions. Args (JSON): {"after": str} (an ext_id, or "" for the first page).
     Returns JSON: {"items": [as list_extensions], "next": str|null}: "next" is the "after" of the next page."""
-    items, after = _page(_extension_entries(), "ext_id", _after_of(args))
+    items, after = _listing_page("extensions", _after_of(args))
     return json.dumps({"items": items, "next": after})
-
-
-def _extension_entries() -> list:
-    namespaces = _load_namespaces()
-    manifests = _catalog_manifests()
-    extensions = {}
-    for ns_name in namespaces:
-        split = _split_package_namespace(ns_name, NS_PREFIX_EXT)
-        if split is None:
-            continue
-        ext_id, version = split
-        if _listed_manifest(ns_name, namespaces, manifests) is None:
-            continue
-        extensions.setdefault(ext_id, {"ext_id": ext_id, "versions": []})
-        extensions[ext_id]["versions"].append(version)
-
-    result = []
-    for ext_id, info in sorted(extensions.items()):
-        info["versions"].sort(key=_parse_semver)
-        latest = info["versions"][-1]
-        info["latest"] = latest
-        info["manifest"] = _listed_manifest(f"{NS_PREFIX_EXT}{ext_id}/{latest}", namespaces, manifests)
-        result.append(info)
-    return result
 
 
 @query
@@ -1293,51 +1436,15 @@ def list_codices() -> text:
                     "namespace_prefix": "ext"|"codex"}, ...]
     `namespace_prefix` is that of the latest version — what clients should read.
     """
-    return json.dumps(_page(_codex_entries(), "codex_id", "")[0])
+    return json.dumps(_listing_page("codices", "")[0])
 
 
 @query
 def list_codices_page(args: text) -> text:
     """A page of list_codices. Args (JSON): {"after": str} (a codex_id, or "" for the first page).
     Returns JSON: {"items": [as list_codices], "next": str|null}: "next" is the "after" of the next page."""
-    items, after = _page(_codex_entries(), "codex_id", _after_of(args))
+    items, after = _listing_page("codices", _after_of(args))
     return json.dumps({"items": items, "next": after})
-
-
-def _codex_entries() -> list:
-    namespaces = _load_namespaces()
-    manifests = _catalog_manifests()
-    codices = {}
-    for ns_name in namespaces:
-        if ns_name.startswith(NS_PREFIX_CODEX):
-            prefix, tag = NS_PREFIX_CODEX, "codex"
-        elif ns_name.startswith(NS_PREFIX_EXT):
-            prefix, tag = NS_PREFIX_EXT, "ext"
-        else:
-            continue
-        split = _split_package_namespace(ns_name, prefix)
-        if split is None:
-            continue
-        manifest = _listed_manifest(ns_name, namespaces, manifests)
-        if manifest is None:
-            continue
-        if tag == "ext" and manifest.get("kind") != "codex":
-            continue
-        codex_id, version = split
-        entry = codices.setdefault(
-            codex_id, {"codex_id": codex_id, "versions": [], "_prefixes": {}}
-        )
-        entry["versions"].append(version)
-        entry["_prefixes"][version] = tag
-
-    result = []
-    for codex_id, info in sorted(codices.items()):
-        info["versions"].sort(key=_parse_semver)
-        latest = info["versions"][-1]
-        info["latest"] = latest
-        info["namespace_prefix"] = info.pop("_prefixes")[latest]
-        result.append(info)
-    return result
 
 
 @query
@@ -1350,14 +1457,11 @@ def latest_version(args: text) -> text:
     params = json.loads(args)
     category = params.get("category", "")
     item_id = params.get("item_id", "")
-    if category == "ext":
-        prefix = f"{NS_PREFIX_EXT}{item_id}/"
-    elif category == "codex":
-        prefix = f"{NS_PREFIX_CODEX}{item_id}/"
-    else:
+    if category not in ("ext", "codex"):
         return json.dumps({"error": f"Unknown category: {category}. Use 'ext' or 'codex'"})
+    prefix = f"{category}/{item_id}/"
 
-    version = _find_latest_version(_load_namespaces(), prefix)
+    version = _latest_version(category, item_id)
     if not version:
         return json.dumps({"error": f"No versions found for {category}/{item_id}"})
     return json.dumps({"latest": version, "namespace": f"{prefix}{version}"})
@@ -1378,7 +1482,7 @@ def get_extension_manifest(args: text) -> text:
         version = ""
 
     if not version:
-        version = _find_latest_version(_load_namespaces(), f"{NS_PREFIX_EXT}{ext_id}/")
+        version = _latest_version("ext", ext_id)
         if not version:
             return json.dumps({"error": f"No versions found for extension '{ext_id}'"})
 
@@ -1397,7 +1501,7 @@ def get_extension_manifest(args: text) -> text:
             manifest = json.loads(f.read())
     except (FileNotFoundError, OSError):
         return json.dumps({"error": f"manifest.json not found in {ns}"})
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
         return json.dumps({"error": f"Invalid JSON in manifest.json for {ns}"})
     if not isinstance(manifest, dict):
         return json.dumps({"error": f"manifest.json in {ns} is not an object"})
@@ -1714,7 +1818,8 @@ def store_file(args: text) -> text:
         content = base64.b64decode(content_b64)
     except Exception as e:
         return json.dumps({"error": f"Invalid base64: {e}"})
-    too_large = _too_large_to_hash("a file", len(content), how) or _manifest_refusal(namespace, path, len(content))
+    too_large = (_too_large_to_hash("a file", len(content), how)
+                 or _manifest_refusal(namespace, path, len(content), content))
     if too_large:
         return too_large
 
@@ -2389,6 +2494,9 @@ def finalize_chunked_file(args: text) -> text:
         return json.dumps({"error": f"Assembly file missing for {namespace}/{path}"})
 
     refused = _manifest_refusal(namespace, path, st["size"])
+    if not refused and path == "manifest.json" and namespace.split("/")[0] in DELEGABLE_KINDS:
+        with open(assembly, "rb") as f:  # at most MANIFEST_BYTES_MAX bytes
+            refused = _manifest_refusal(namespace, path, st["size"], f.read())
     if refused:
         _drop_staging(key)
         return refused
@@ -2541,8 +2649,8 @@ def _handle_http(req: dict) -> dict:
     # Catalog routes the realm package manager fetches. These are not files. A page at a time, by id: ?after=<id> gives
     # the page after <id>, and X-Next-After the after of the next page while there is one.
     if path in ("api/extensions", "api/codices"):
-        entries, key = (_extension_entries(), "ext_id") if path == "api/extensions" else (_codex_entries(), "codex_id")
-        items, after = _page(entries, key, _query_value(query, "after"))
+        listing = "extensions" if path == "api/extensions" else "codices"
+        items, after = _listing_page(listing, _query_value(query, "after"))
         headers = [("Access-Control-Expose-Headers", "X-Next-After")]
         if after is not None:
             headers.append(("X-Next-After", _percent_encode(after)))

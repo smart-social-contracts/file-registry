@@ -878,6 +878,7 @@ class TestPackageCatalog(unittest.TestCase):
                 f.write(content)
             meta["files"][path] = {"size": len(content), "sha256": "", "current_version": 1}
         _save_meta(ns, meta)
+        _mod._record_namespace(ns, meta, manifest_changed=True)  # its catalogue record, as a write keeps it
 
     def _package(self, ns, manifest, extra=None):
         files = {"manifest.json": json.dumps(manifest), "backend/entry.py": "# code"}
@@ -1245,13 +1246,13 @@ class TestQuotas(unittest.TestCase):
         self._as(self.ME)
         store_file(json.dumps({"namespace": "ext/a/1.0.0", "path": "manifest.json",
                                "content_b64": base64.b64encode(b'{"name": "a"}').decode()}))
-        catalog = _mod._registry_file("_catalog.json")
-        with open(catalog) as f:
+        record = _mod._catalog_path("extensions", "a", "v", "1.0.0.json")
+        with open(record) as f:
             kept = f.read()
-        os.remove(catalog)
+        os.remove(record)
         self._store("ext/a/1.0.0", "frontend/x.js", 10)
-        self.assertFalse(os.path.exists(catalog))  # not written again
-        with open(catalog, "w") as f:
+        self.assertFalse(os.path.exists(record))  # not written again
+        with open(record, "w") as f:
             f.write(kept)
 
     # -- an upgrade ----------------------------------------------------------------------------------------------
@@ -1303,16 +1304,14 @@ class TestQuotas(unittest.TestCase):
 
 class TestCatalogHttpRoutes(unittest.TestCase):
     def test_api_routes_are_not_file_lookups(self):
-        original_ext = _mod._extension_entries
-        original_codex = _mod._codex_entries
-        _mod._extension_entries = lambda: [{"ext_id": "agora"}]
-        _mod._codex_entries = lambda: [{"codex_id": "common"}]
+        original = _mod._listing_page
+        _mod._listing_page = lambda listing, after: ([{"ext_id": "agora"}] if listing == "extensions"
+                                                     else [{"codex_id": "common"}], None)
         try:
             ext = _mod._handle_http({"method": "GET", "url": "/api/extensions"})
             codex = _mod._handle_http({"method": "GET", "url": "/api/codices?x=1"})
         finally:
-            _mod._extension_entries = original_ext
-            _mod._codex_entries = original_codex
+            _mod._listing_page = original
         self.assertEqual(ext["status_code"], 200)
         self.assertEqual(json.loads(ext["body"]), [{"ext_id": "agora"}])
         self.assertEqual(codex["status_code"], 200)

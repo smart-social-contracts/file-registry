@@ -60,13 +60,17 @@ is never resolved as latest. (Issue [#3](https://github.com/smart-social-contrac
 | `latest_version(args)` | `{category: "ext"\|"codex", item_id}` | `{latest, namespace}` |
 | `get_extension_manifest(args)` | `{ext_id, version?}` | the whole manifest plus `_version` and `_namespace`; `version` null or `"latest"` picks the highest |
 
-A package's `manifest.json` is at most 64 KiB when it is written. A listing shows of each manifest only these fields,
-text cut at its bound: `name`, `version`, `kind`, `author`, `icon`, `sidebar_label`, `short_description`,
-`description` (1,000 characters), `repository`, `doc_url`, `license`, `url_path`, `show_in_sidebar`, `price_e8s` and
-`categories` (16); a manifest stored before over 64 KiB is listed with none. A listing comes a page of at most 512 KiB
-at a time, by id: `list_extensions()` and `GET /api/extensions` give the first page in the shape they always had, which
-holds every package of a registry of our size; `list_extensions_page {after}`, and `GET /api/extensions?after=<id>`
-with the next `after` in the `X-Next-After` header, give the others. `list_codices` and `/api/codices` alike.
+A package's `manifest.json` is a JSON object of at most 64 KiB when it is written. A listing shows of each manifest
+only these fields, at most 1,536 bytes as JSON as it is kept and sent (each field cut to its share, the last ones left
+out when the whole is still over): `name`, `version`, `kind`, `url_path`, `icon`, `sidebar_label`, `author`,
+`license`, `short_description`, `description`, `repository`, `doc_url`, `show_in_sidebar`, `price_e8s` and
+`categories` (8); a manifest stored before over 64 KiB is listed with none. The catalogue keeps one record per package,
+so a listing page reads only the packages it shows and a manifest write only its own package's record. A listing comes
+a page of at most 512 KiB at a time, by id: `list_extensions()` and `GET /api/extensions` give the first page in the
+shape they always had; `list_extensions_page {after}`, and `GET /api/extensions?after=<id>` with the next `after` in the
+`X-Next-After` header (percent-encoded, exposed to browsers, absent on the last page), give the others. `list_codices`
+and `/api/codices` alike. A caller that needs one package asks `latest_version` or `get_extension_manifest`, which read
+that package only.
 
 ### Authenticated updates (publisher or controller)
 | Method | Args | Description |
@@ -280,8 +284,10 @@ calls, at most 8 uploads and 80 staged files a call.
 Every refusal says which limit, how much is used, and what to do.
 
 The listings (`/`, `list_namespaces`, `list_extensions`, `list_codices`, `get_stats`) read what each write keeps
-(a namespace's counts, a package's manifest), not every namespace. After an upgrade, the namespaces stored before are
-counted in the background, ten at a time.
+(a namespace's counts, a package's catalogue record), not every namespace. After an upgrade, the namespaces stored
+before are counted and catalogued in the background, ten at a time, and a registry that kept its catalogue in one
+`_catalog.json` has its package records written 25 namespaces at a time; a listing shows a package once it has been
+reached, and `latest_version` and `get_extension_manifest` find it before that too.
 
 ## File size limits
 
