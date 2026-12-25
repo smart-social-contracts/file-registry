@@ -683,14 +683,22 @@ def _bad_segment(value: str) -> bool:
     return any(s in ("", ".", "..") for s in value.split("/"))
 
 
-def _namespace_error(namespace: str) -> str | None:
-    """Why ``namespace`` cannot hold files, or None."""
+def _not_plain_text(value: str) -> bool:
+    """Whether ``value`` holds a control character (C0, DEL, C1) or a lone surrogate: what a package digest's
+    ``path<TAB>hash<LF>`` lines cannot tell apart, and what has no UTF-8 bytes to hash (realms-gos package_path)."""
+    return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F or 0xD800 <= ord(ch) <= 0xDFFF for ch in value)
+
+
+def _namespace_error(namespace: str, new: bool = False) -> str | None:
+    """Why ``namespace`` cannot hold files, or None. ``new``: for a file written now."""
     if not isinstance(namespace, str) or not namespace:
         return "namespace is empty"
     if _bad_segment(namespace):
         return f"namespace '{namespace}' has an empty, '.' or '..' segment"
     if namespace.startswith("_"):
         return f"namespace '{namespace}' starts with '_', which the registry keeps for its own records"
+    if new and _not_plain_text(namespace):
+        return f"namespace {namespace[:200]!r} holds a control character or a lone surrogate"
     return None
 
 
@@ -707,6 +715,8 @@ def _path_error(path: str, new: bool = False) -> str | None:
     if new and (NAMESPACE_META_FILE in segments or VERSIONS_FOLDER in segments):
         return (f"path '{path}' has a part named {NAMESPACE_META_FILE} or {VERSIONS_FOLDER}, which the registry keeps "
                 "for its own records")
+    if new and _not_plain_text(path):
+        return f"path {path[:200]!r} holds a control character or a lone surrogate"
     return None
 
 
@@ -752,7 +762,7 @@ def _namespace_of(location: str):
 
 def _write_target_error(namespace, path, new: bool = True) -> str | None:
     """A JSON error when a file may not be written (``new``) or deleted at ``namespace``/``path``, or None."""
-    problem = _namespace_error(namespace) or _path_error(path, new) or _overlap_error(namespace, path)
+    problem = _namespace_error(namespace, new) or _path_error(path, new) or _overlap_error(namespace, path)
     return json.dumps({"error": problem}) if problem else None
 
 
@@ -1410,6 +1420,10 @@ def _package_digest(namespace: str) -> Tuple[str | None, str | None]:
     such files come to at most HASH_BYTES_PER_MESSAGE bytes; past that, _NotHashedYet names the files to upload
     again."""
     files = _load_meta(namespace).get("files", {})
+    unplain = sorted(p for p in files if _not_plain_text(p))
+    if unplain:  # stored before such paths were refused: their lines could read as another package's
+        return None, (f"{namespace} holds a file path the realm does not take: {unplain[0][:200]!r} (no control "
+                      "characters or lone surrogates): delete it, or publish the package again")
     if "manifest.json" not in files:
         return None, f"{namespace} holds no manifest.json, so no package"
     try:

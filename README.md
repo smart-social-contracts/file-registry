@@ -147,8 +147,10 @@ not served, over HTTP or by `get_file`, `get_file_size`, `get_file_chunk`, `list
 A read or an approval takes a namespace of the registry under exactly its registered name: a folder of a namespace
 (`ext/agora/1.0.0/docs`) is no namespace of its own, `list_files` lists nothing for it and the other reads answer
 "not a namespace of the registry", and `set_namespace_approval` refuses any other spelling (`ext/agora/1.0.0/`).
-A file written now takes neither `_meta.json` nor `__versions` as any part of its path; one stored under such a name
-before stays readable and deletable.
+A file written now takes neither `_meta.json` nor `__versions` as any part of its path, and its path and namespace hold
+no control character (U+0000–U+001F, U+007F–U+009F) and no lone surrogate (U+D800–U+DFFF), as realms-gos requires of
+the paths it installs. A file stored under such a name before stays readable and deletable, and a namespace that holds
+a path with such a character has no package digest.
 
 With CORS headers — suitable for:
 ```html
