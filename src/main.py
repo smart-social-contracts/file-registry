@@ -883,8 +883,9 @@ def _latest_version(kind: str, package: str) -> str:
         versions = {k.split(":", 1)[1] for k in _catalog_versions("codices", package) if k.startswith("codex:")}
     prefix = f"{kind}/{package}/"
     pending = set(_load_json(_catalog_pending_file(), []))
+    not_started = os.path.exists(_registry_file("_catalog.json"))  # the carry-over's first step has not run yet
     for namespace, info in _namespaces_read().items():
-        if namespace.startswith(prefix) and (not _indexed(info) or namespace in pending):
+        if namespace.startswith(prefix) and (not _indexed(info) or not_started or namespace in pending):
             version = namespace[len(prefix):]
             if version and "/" not in version and _read_manifest(namespace) is not None:
                 versions.add(version)
@@ -933,6 +934,7 @@ def _index_pending(batch: int = INDEX_BATCH) -> int:
 
 def _schedule_index(delay_s: int = 0) -> None:
     def tick():
+        _start_catalog_migration()
         if _index_pending() + _catalog_migrate() > 0:
             _schedule_index(1)
 
@@ -942,8 +944,10 @@ def _schedule_index(delay_s: int = 0) -> None:
 @post_upgrade
 def post_upgrade_() -> None:
     """Nothing stored is changed or refused by an upgrade: the namespaces stored before the quotas are indexed, and the
-    catalogue records of a registry that kept one _catalog.json are written, in the background, a few at a time."""
-    _start_catalog_migration()
+    catalogue records of a registry that kept one _catalog.json are written, in the background, a few at a time.
+
+    Only the timer is set here. When post_upgrade runs the canister's files are not there yet (the file system is
+    restored after it), so a file read here finds nothing, and a shared record read here would be kept empty."""
     _schedule_index(0)
 
 

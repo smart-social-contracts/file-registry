@@ -331,6 +331,33 @@ class TestTheUpgradeCarriesTheCatalogueOver(CatalogueCase):
         self.assertEqual(json.loads(_mod.latest_version(json.dumps({"category": "ext", "item_id": "old59"}))),
                          {"latest": "1.0.0", "namespace": "ext/old59/1.0.0"})
 
+    def test_post_upgrade_reads_no_file_and_the_first_step_starts_the_carry_over(self):
+        """On the canister post_upgrade runs before the file system is restored: it finds no file there."""
+        timers = []
+
+        def no_files_yet(*args, **kwargs):
+            raise AssertionError("post_upgrade touched the file system")
+
+        with mock.patch.object(_mod.ic, "set_timer", lambda delay, fn: timers.append(fn), create=True):
+            with mock.patch("builtins.open", no_files_yet), mock.patch.object(_mod.os, "listdir", no_files_yet), \
+                    mock.patch.object(_mod.os.path, "exists", no_files_yet), \
+                    mock.patch.object(_mod.os.path, "isfile", no_files_yet):
+                _mod.post_upgrade_()
+            self.assertEqual(len(timers), 1)
+            self.assertTrue(os.path.exists(_mod._registry_file("_catalog.json")))  # nothing started yet
+            for package in ("old00", "old37", "old59"):  # answered before the first step
+                self.assertEqual(json.loads(_mod.latest_version(json.dumps({"category": "ext", "item_id": package}))),
+                                 {"latest": "1.0.0", "namespace": f"ext/{package}/1.0.0"})
+                manifest = json.loads(_mod.get_extension_manifest(json.dumps({"ext_id": package, "version": None})))
+                self.assertEqual(manifest["id"], package)
+            timers.pop(0)()
+            self.assertFalse(os.path.exists(_mod._registry_file("_catalog.json")))
+            self.assertTrue(os.path.exists(_mod._catalog_pending_file()))
+            while timers:
+                timers.pop(0)()
+        self.assertEqual(len(json.loads(_mod.list_extensions())), 60)
+        self.assertFalse(os.path.exists(_mod._catalog_pending_file()))
+
     def test_post_upgrade_starts_it_and_the_timer_finishes_it(self):
         timers = []
         with mock.patch.object(_mod.ic, "set_timer", lambda delay, fn: timers.append(fn), create=True):
