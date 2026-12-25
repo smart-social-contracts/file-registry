@@ -475,6 +475,52 @@ def _json_bytes(value) -> int:
     return _utf8_bytes(json.dumps(value))
 
 
+_HEX = frozenset("0123456789abcdefABCDEF")
+
+
+def _unit(text, i):
+    """The UTF-16 code unit of a ``\\uXXXX`` escape at ``text[i]``, or None."""
+    digits = text[i + 2:i + 6]
+    return int(digits, 16) if text.startswith("\\u", i) and len(digits) == 4 and set(digits) <= _HEX else None
+
+
+def _paired(text):
+    """JSON text with each escaped surrogate pair written as the character it stands for and each lone escaped
+    surrogate as U+FFFD. Any other escape, an escaped backslash among them, is passed over whole. (Casals' ``paired``,
+    src/model.py: the canister's json decodes an escaped pair into two surrogate code points, not into one character,
+    and a str holding one cannot be kept, written or sent.)"""
+    out, start, i = [], 0, text.find("\\")
+    while i >= 0:
+        unit = _unit(text, i)
+        if unit is not None and 0xD800 <= unit <= 0xDFFF:
+            low = _unit(text, i + 6) if unit <= 0xDBFF else None
+            if low is not None and 0xDC00 <= low <= 0xDFFF:
+                out += [text[start:i], chr(0x10000 + ((unit - 0xD800) << 10) + low - 0xDC00)]
+                start = i + 12
+            else:
+                out += [text[start:i], "\ufffd"]
+                start = i + 6
+            i = start
+        else:
+            i += 6 if unit is not None else 2
+        i = text.find("\\", i)
+    return "".join(out) + text[start:]
+
+
+def _loads(text):
+    """json.loads of text somebody else wrote (a package's manifest.json): an escaped surrogate pair is read as the
+    character it stands for and a lone one as U+FFFD, whatever the runtime's json does with them. (Casals' ``loads``.)"""
+    if isinstance(text, (bytes, bytearray)):
+        text = bytes(text).decode("utf-8")
+    if "\\u" in text:
+        text = _paired(text)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:  # a lone surrogate as it is, which no Candid text carries but a str can
+        text = "".join("\ufffd" if "\ud800" <= ch <= "\udfff" else ch for ch in text)
+    return json.loads(text)
+
+
 def _save_json(path: str, value) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
@@ -1076,7 +1122,7 @@ def _manifest_refusal(namespace: str, path: str, size: int, content: bytes | Non
                                     f"would be {size:,}: keep long texts in files of the package"})
     if content is not None:
         try:
-            manifest = json.loads(content.decode("utf-8"))
+            manifest = _loads(content)
         except (ValueError, UnicodeDecodeError, RecursionError):
             manifest = None
         if not isinstance(manifest, dict):
@@ -1420,7 +1466,7 @@ def _read_manifest(namespace: str):
         if os.path.getsize(_file_path(namespace, "manifest.json")) > MANIFEST_BYTES_MAX:
             return {}
         with open(_file_path(namespace, "manifest.json"), "r") as f:
-            manifest = json.loads(f.read())
+            manifest = _loads(f.read())
     except (FileNotFoundError, json.JSONDecodeError, OSError, UnicodeDecodeError, RecursionError):
         return None
     return manifest if isinstance(manifest, dict) else None
@@ -1549,7 +1595,7 @@ def get_extension_manifest(args: text) -> text:
                                     "manifest may have: read it with get_file_chunk"})
     try:
         with open(_file_path(ns, "manifest.json"), "r") as f:
-            manifest = json.loads(f.read())
+            manifest = _loads(f.read())
     except (FileNotFoundError, OSError):
         return json.dumps({"error": f"manifest.json not found in {ns}"})
     except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
@@ -1766,7 +1812,11 @@ def _package_digest(namespace: str) -> Tuple[str | None, str | None]:
                       "may have: publish it again, smaller")
     try:
         with open(_file_path(namespace, "manifest.json"), "rb") as f:
-            manifest = json.loads(f.read(MANIFEST_BYTES_MAX + 1))
+            text = f.read(MANIFEST_BYTES_MAX + 1).decode("utf-8")
+        if _paired(text).count("\ufffd") > text.count("\ufffd"):
+            return None, (f"{namespace}/manifest.json escapes half of a character (a lone \\uD800-\\uDFFF), which no "
+                          "two tools read alike: publish it with the character written as it is")
+        manifest = _loads(text)
     except (OSError, ValueError, RecursionError):
         return None, f"{namespace}/manifest.json is not JSON"
     if not isinstance(manifest, dict):

@@ -367,6 +367,70 @@ class TestTheUpgradeCarriesTheCatalogueOver(CatalogueCase):
         self.assertEqual(len(json.loads(_mod.list_extensions())), 60)
 
 
+class TestAManifestWrittenWithEscapes(CatalogueCase):
+    """CPython's json.dump writes a character outside the Basic Multilingual Plane as an escaped surrogate pair, which
+    the canister's json decodes into two surrogate code points: a manifest is read with the pair joined into its
+    character, and a lone escaped half as U+FFFD. The bytes stored, and so the digest, stay as uploaded."""
+
+    ESCAPED = b'{"id": "esc", "version": "1.0.0", "name": "Party \\ud83c\\udf89", "backend": "entry"}'
+    LONE = b'{"id": "lone", "version": "1.0.0", "name": "half \\ud83c"}'
+    # Digests of manifest.json, frontend/app.js and backend/entry.py, computed apart with CPython from the bytes.
+    APP, ENTRY = b"export const app = 1;\n", b"def run():\n    return 'ok'\n"
+    DIGESTS = {
+        "plain": (b'{"id": "plain", "version": "1.0.0", "name": "Party", "backend": "entry"}',
+                  "sha256:10681021bb862ca2a29e80ef53e728116404c76c9420bd04f0a951006b65dad6"),
+        "raw": ('{"id": "raw", "version": "1.0.0", "name": "Party \U0001F389", "backend": "entry"}'.encode(),
+                "sha256:27d9cd2045bd618622de359b6b21166f2d053a9fd27472b7997f6e1f6caf09b6"),
+        "escaped": (b'{"id": "escaped", "version": "1.0.0", "name": "Party \\ud83c\\udf89", "backend": "entry"}',
+                    "sha256:fc994040de33030122eb9b5d75c41f69fb3b811251b5c9245ea574b3fdd813f6"),
+    }
+
+    def setUp(self):
+        super().setUp()
+        patch = canister_json()  # what the registry keeps it writes as the canister does, a character as it is
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_json_never_reads_an_escaped_pair_of_a_manifest(self):
+        seen, real = [], json.loads
+
+        def recording(text, *args, **kwargs):
+            seen.append(text if isinstance(text, str) else bytes(text).decode("utf-8", "replace"))
+            return real(text, *args, **kwargs)
+
+        with mock.patch.object(json, "loads", recording):
+            self.assertTrue(self.write("ext/esc/1.0.0", "manifest.json", self.ESCAPED).get("ok"))
+            _mod.list_extensions()
+            _mod.get_extension_manifest('{"ext_id": "esc", "version": null}')
+            _mod._package_digest("ext/esc/1.0.0")
+        self.assertTrue(seen)
+        self.assertFalse([text for text in seen if "\\ud83c" in text.lower()])
+
+    def test_it_is_listed_and_served_with_its_character_and_kept_as_uploaded(self):
+        self.assertTrue(self.write("ext/esc/1.0.0", "manifest.json", self.ESCAPED).get("ok"))
+        (entry,) = json.loads(_mod.list_extensions())
+        self.assertEqual(entry["manifest"]["name"], "Party \U0001F389")
+        served = json.loads(_mod.get_extension_manifest(json.dumps({"ext_id": "esc", "version": None})))
+        self.assertEqual(served["name"], "Party \U0001F389")
+        kept = json.loads(_mod.get_file(json.dumps({"namespace": "ext/esc/1.0.0", "path": "manifest.json"})))
+        self.assertEqual(base64.b64decode(kept["content_b64"]), self.ESCAPED)
+
+    def test_a_lone_half_is_read_as_the_replacement_character_and_given_no_digest(self):
+        self.assertTrue(self.write("ext/lone/1.0.0", "manifest.json", self.LONE).get("ok"))
+        (entry,) = json.loads(_mod.list_extensions())
+        self.assertEqual(entry["manifest"]["name"], "half \ufffd")
+        digest, why = _mod._package_digest("ext/lone/1.0.0")
+        self.assertIsNone(digest)
+        self.assertIn("escapes half of a character", why)
+
+    def test_the_digest_is_the_one_tools_outside_compute(self):
+        for name, (manifest, digest) in self.DIGESTS.items():
+            ns = f"ext/{name}/1.0.0"
+            for path, content in (("manifest.json", manifest), ("frontend/app.js", self.APP),
+                                  ("backend/entry.py", self.ENTRY)):
+                self.assertTrue(self.write(ns, path, content).get("ok"), (name, path))
+            self.assertEqual(_mod._package_digest(ns), (digest, None), name)
+
 class TestAManifestFromBefore(CatalogueCase):
 
     def test_a_manifest_stored_before_over_the_bound_does_not_break_the_listing(self):
