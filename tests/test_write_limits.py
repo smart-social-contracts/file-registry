@@ -98,24 +98,37 @@ class TestTheIndexOfANamespace(LimitCase):
                     break
                 n += 1
             self.assertIn(f"the index of namespace {ns}, its files and their kept copies,", reply["error"])
-            self.assertIn("the limit is 4,000: delete files or old versions it no longer needs", reply["error"])
+            self.assertIn("the limit is 4,000: delete files it no longer needs", reply["error"])
             self.assertLessEqual(os.path.getsize(_mod._meta_path(ns)), 4000)
             # a delete is never refused, and makes room again
             self.assertTrue(json.loads(_mod.delete_file(json.dumps(
                 {"namespace": ns, "path": f"frontend/{'f' * 100}0.js"}))).get("ok"))
             self.assertTrue(self.write(ns, "frontend/again.js", b"").get("ok"))
 
-    def test_an_index_already_past_its_cap_stays_readable_and_deletable(self):
+    def test_a_replacement_in_a_full_index_drops_the_oldest_copies_instead_of_refusing(self):
+        ns = "ext/rewritten/1.0.0"
+        with mock.patch.object(_mod, "PACKAGE_INDEX_BYTES_MAX", 6000):
+            for n in range(40):  # one file written again and again: its old versions fill the index
+                self.assertTrue(self.write(ns, "frontend/app.js", b"v%d" % n).get("ok"), n)
+            self.assertTrue(self.write(ns, "frontend/other.js", b"x").get("ok"))
+            self.assertTrue(self.write(ns, "frontend/other.js", b"y").get("ok"))  # a replacement, the index full
+            self.assertLessEqual(os.path.getsize(_mod._meta_path(ns)), 6000)
+            history = [h["version"] for h in _load_meta(ns)["files"]["frontend/app.js"]["history"]]
+            self.assertEqual(history, sorted(history))
+            self.assertGreater(history[0], 1)  # the oldest copies went first
+
+    def test_an_index_already_past_its_cap_drops_old_copies_and_stays_readable_and_deletable(self):
         ns = "ext/big/1.0.0"
         self.assertTrue(self.write(ns, "manifest.json", b'{"id": "big", "version": "1.0.0"}').get("ok"))
         meta = _load_meta(ns)  # as a registry without the cap let it grow
-        meta["files"]["manifest.json"]["history"] = [{"version": v, "size": 0, "content_type": "t" * 1000}
-                                                     for v in range(300)]
+        meta["files"]["manifest.json"]["history"] = [{"version": v, "size": 0, "content_type": "t" * 1000,
+                                                      "updated": v} for v in range(300)]
         _save_meta(ns, meta)
         self.assertGreater(os.path.getsize(_mod._meta_path(ns)), _mod.PACKAGE_INDEX_BYTES_MAX)
-        self.assertIn("the index of namespace", self.write(ns, "frontend/new.js").get("error", ""))
         self.assertEqual([f["path"] for f in json.loads(_mod.list_files(json.dumps({"namespace": ns})))],
                          ["manifest.json"])
+        self.assertTrue(self.write(ns, "frontend/new.js").get("ok"))
+        self.assertLessEqual(os.path.getsize(_mod._meta_path(ns)), _mod.PACKAGE_INDEX_BYTES_MAX)
         self.assertTrue(json.loads(_mod.delete_file(json.dumps({"namespace": ns, "path": "manifest.json"}))).get("ok"))
 
     def test_a_controller_is_not_limited(self):

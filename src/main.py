@@ -493,13 +493,14 @@ def _limit_refusal(what: str, used: int, cap: int, unit: str, remedy: str) -> st
     return json.dumps({"error": f"{what} would be {used:,} {unit}; the limit is {cap:,}: {remedy}"})
 
 
-def _make_room(namespace: str, path: str, meta: dict, new_size: int, caller_str: str, finishing: str = "") -> tuple:
-    """Before ``path`` of ``namespace`` is written with ``new_size`` bytes by ``caller_str``: ``(refusal, keep)``.
-    ``refusal`` is a JSON refusal when the namespace's caps or the writer's limit do not allow the write (else None),
-    ``keep`` whether the version it replaces is to be kept as a copy. Old copies go, oldest first and the replaced
-    version last, before a write is refused: only the current files alone refuse it. The writer's limit counts their
-    chunked uploads in progress too, but the one ``finishing`` (its staging key), whose bytes are ``new_size``. A
-    controller is not limited."""
+def _make_room(namespace: str, path: str, meta: dict, new_size: int, caller_str: str, finishing: str = "",
+               content_type: str = "") -> tuple:
+    """Before ``path`` of ``namespace`` is written with ``new_size`` bytes (and ``content_type``) by ``caller_str``:
+    ``(refusal, keep)``. ``refusal`` is a JSON refusal when the namespace's caps, its index's cap or the writer's limit
+    do not allow the write (else None), ``keep`` whether the version it replaces is to be kept as a copy. Old copies go,
+    oldest first and the replaced version last, before a write is refused, for bytes and for room in the index alike:
+    only the current files alone refuse it. The writer's limit counts their chunked uploads in progress too, but the one
+    ``finishing`` (its staging key), whose bytes are ``new_size``. A controller is not limited."""
     if ic.is_controller(ic.caller()):
         return None, True
     files_cap, bytes_cap, kind = _namespace_caps(namespace)
@@ -518,12 +519,20 @@ def _make_room(namespace: str, path: str, meta: dict, new_size: int, caller_str:
     if old:
         candidates.append((None, path, old))  # the version replaced, kept as a copy unless room is needed
     kept_bytes = sum(int(h.get("size", 0) or 0) for _t, _p, h in candidates)
+    # The index after the write: an entry for the file, and one for the version it replaces, kept as a copy
+    index_cap = PACKAGE_INDEX_BYTES_MAX if namespace.split("/")[0] in DELEGABLE_KINDS else OTHER_INDEX_BYTES_MAX
+    entry_bytes = len(json.dumps(path)) + len(json.dumps(content_type)) + _INDEX_ENTRY_BYTES
+    index = len(json.dumps(meta)) + 2 * entry_bytes
     drop = []
     for entry in candidates:
-        if current + kept_bytes <= bytes_cap:
+        if current + kept_bytes <= bytes_cap and index <= index_cap:
             break
         drop.append(entry)
         kept_bytes -= int(entry[2].get("size", 0) or 0)
+        index -= entry_bytes if entry[0] is None else len(json.dumps(entry[2])) + 2
+    if index > index_cap:
+        return _limit_refusal(f"the index of namespace {namespace}, its files and their kept copies,", index, index_cap,
+                              "bytes", "delete files it no longer needs"), True
     changes = {}
     for _t, _p, h in drop:
         writer = _writer(h, namespace)
@@ -1017,20 +1026,6 @@ def _manifest_refusal(namespace: str, path: str, size: int, content: bytes | Non
         if not isinstance(manifest, dict):
             return json.dumps({"error": "a package's manifest.json is a JSON object, in UTF-8, that does not nest too "
                                         "deep"})
-    return None
-
-
-def _index_refusal(namespace: str, meta: dict, path: str, content_type: str) -> str | None:
-    """A JSON refusal when writing ``path`` would grow ``namespace``'s index past what it may hold, else None (a
-    controller is not limited). The write adds an entry for the file and keeps the one it replaces as a copy."""
-    if ic.is_controller(ic.caller()):
-        return None
-    cap = PACKAGE_INDEX_BYTES_MAX if namespace.split("/")[0] in DELEGABLE_KINDS else OTHER_INDEX_BYTES_MAX
-    entry = len(json.dumps(path)) + len(json.dumps(content_type)) + _INDEX_ENTRY_BYTES
-    size = len(json.dumps(meta)) + 2 * entry
-    if size > cap:
-        return _limit_refusal(f"the index of namespace {namespace}, its files and their kept copies,", size, cap,
-                              "bytes", "delete files or old versions it no longer needs")
     return None
 
 
@@ -1829,10 +1824,7 @@ def store_file(args: text) -> text:
         return refused
     _index_namespace(namespace)  # one stored before the quotas is counted before its counts change
     meta = _load_meta(namespace)
-    refused = _index_refusal(namespace, meta, path, content_type)
-    if refused:
-        return refused
-    refused, keep = _make_room(namespace, path, meta, len(content), caller_str)
+    refused, keep = _make_room(namespace, path, meta, len(content), caller_str, content_type=content_type)
     if refused:
         return refused
     _ensure_namespace_exists(namespace, caller_str)
@@ -2512,9 +2504,8 @@ def finalize_chunked_file(args: text) -> text:
     if not refused:
         _index_namespace(namespace)
         meta = _load_meta(namespace)
-        refused = _index_refusal(namespace, meta, path, st["content_type"] or _guess_content_type(path))
-    if not refused:
-        refused, keep = _make_room(namespace, path, meta, st["size"], caller_str, finishing=key)
+        refused, keep = _make_room(namespace, path, meta, st["size"], caller_str, finishing=key,
+                                   content_type=st["content_type"] or _guess_content_type(path))
     if refused:
         _drop_staging(key)
         return refused

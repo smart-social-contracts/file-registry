@@ -262,7 +262,8 @@ it over.
 
 A namespace's index (`_meta.json`: each file and kept copy with its path, content type and hash) holds at most 256 KiB
 for a package namespace and 1 MiB for any other; the byte caps above count only the files. A write that would grow it
-past that is refused; a delete makes room. A file written now has a path of at most 512 bytes in at most 32 parts and
+past that makes room as it does for bytes, its oldest kept copies going first (the version being replaced last); only
+its current files alone refuse a write, and a delete makes room. A file written now has a path of at most 512 bytes in at most 32 parts and
 a namespace of at most 128 bytes in at most 8 parts, each part at most 255 bytes; a `content_type` it states is a MIME
 type of at most 255 printable ASCII characters; an approval's `notes` are text of at most 4,096 characters.
 
