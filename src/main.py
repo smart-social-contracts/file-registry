@@ -173,12 +173,23 @@ def _load_namespaces() -> dict:
     return _copy_record(_shared_record(NAMESPACES_FILE))
 
 
+def _namespaces_read() -> dict:
+    """The namespaces record itself, for a caller that only reads it: it must not be changed (_load_namespaces gives
+    a copy to change and save)."""
+    return _shared_record(NAMESPACES_FILE)
+
+
 def _save_namespaces(ns: dict):
     _keep_shared_record(NAMESPACES_FILE, ns)
 
 
 def _load_acl() -> dict:
     return _copy_record(_shared_record(ACL_FILE))
+
+
+def _acl_read() -> dict:
+    """The ACL record itself, for a caller that only reads it: it must not be changed (_load_acl gives a copy)."""
+    return _shared_record(ACL_FILE)
 
 
 def _save_acl(acl: dict):
@@ -476,13 +487,13 @@ def _usage(meta: dict) -> tuple:
 
 def _writer(entry: dict, namespace: str) -> str:
     """Who wrote a file or a kept copy: as recorded, else (written before this was kept) the namespace's owner."""
-    return entry.get("by") or _load_namespaces().get(namespace, {}).get("owner", "")
+    return entry.get("by") or _namespaces_read().get(namespace, {}).get("owner", "")
 
 
 def _publisher_limit(principal: str) -> tuple:
     """``(namespaces, bytes)`` ``principal`` may have, or None when no limit applies to it (a controller, or a
     principal that may publish on every namespace)."""
-    if ic.is_controller(ic.caller()) or principal in _load_acl().get(WILDCARD_NAMESPACE, []):
+    if ic.is_controller(ic.caller()) or principal in _acl_read().get(WILDCARD_NAMESPACE, []):
         return None
     own = _load_json(_registry_file("_publisher_limits.json"), {}).get(principal) or {}
     return (int(own.get("namespaces", PUBLISHER_NAMESPACES_MAX)), int(own.get("bytes", PUBLISHER_BYTES_MAX)))
@@ -770,7 +781,7 @@ def _start_catalog_migration() -> None:
     old = _registry_file("_catalog.json")
     if not os.path.exists(old):
         return
-    _save_json(_catalog_pending_file(), sorted(ns for ns in _load_namespaces() if _package_of(ns)))
+    _save_json(_catalog_pending_file(), sorted(ns for ns in _namespaces_read() if _package_of(ns)))
     os.remove(old)
 
 
@@ -859,7 +870,7 @@ def _latest_version(kind: str, package: str) -> str:
         versions = {k.split(":", 1)[1] for k in _catalog_versions("codices", package) if k.startswith("codex:")}
     prefix = f"{kind}/{package}/"
     pending = set(_load_json(_catalog_pending_file(), []))
-    for namespace, info in _load_namespaces().items():
+    for namespace, info in _namespaces_read().items():
         if namespace.startswith(prefix) and (not _indexed(info) or namespace in pending):
             version = namespace[len(prefix):]
             if version and "/" not in version and _read_manifest(namespace) is not None:
@@ -886,7 +897,7 @@ def _indexed(info: dict) -> bool:
 def _index_namespace(namespace: str) -> None:
     """Index a namespace stored before quotas were kept: its listing entry, and the bytes of its files and kept copies
     for whoever wrote them (its owner for those written before writers were recorded). Once only."""
-    info = _load_namespaces().get(namespace)
+    info = _namespaces_read().get(namespace)
     if info is None or _indexed(info):
         return
     meta = _load_meta(namespace)
@@ -901,7 +912,7 @@ def _index_namespace(namespace: str) -> None:
 
 def _index_pending(batch: int = INDEX_BATCH) -> int:
     """Index up to ``batch`` namespaces not indexed yet; returns how many are left."""
-    pending = [ns for ns, info in _load_namespaces().items() if not _indexed(info)]
+    pending = [ns for ns, info in _namespaces_read().items() if not _indexed(info)]
     for namespace in pending[:batch]:
         _index_namespace(namespace)
     return max(0, len(pending) - batch)
@@ -936,7 +947,7 @@ def _bytes_of(namespace: str, records: list, sign: int) -> dict:
 def _namespace_limit_refusal(namespace: str, caller_str: str) -> str | None:
     """A JSON refusal when ``caller_str`` may not create ``namespace`` (it is new and they have created their limit
     of namespaces), else None."""
-    namespaces = _load_namespaces()
+    namespaces = _namespaces_read()
     if namespace in namespaces:
         return None
     limit = _publisher_limit(caller_str)
@@ -976,7 +987,7 @@ VERSIONS_FOLDER = "__versions"
 def _registered(namespace) -> bool:
     """Whether ``namespace`` is a namespace of the registry, under exactly this name: the only names whose index the
     registry reads, and the only ones an approval may be recorded for."""
-    return isinstance(namespace, str) and namespace in _load_namespaces()
+    return isinstance(namespace, str) and namespace in _namespaces_read()
 
 
 def _bad_segment(value: str) -> bool:
@@ -1063,7 +1074,7 @@ def _overlap_error(namespace: str, path: str) -> str | None:
     A file is stored at ``<namespace>/<path>``, so ``ext/pkg`` + ``1.0.0/entry.py`` and ``ext/pkg/1.0.0`` +
     ``entry.py`` are the same file, though only one namespace's index would list it.
     """
-    namespaces = _load_namespaces()
+    namespaces = _namespaces_read()
     place = f"{namespace}/{path}"
     for other in namespaces:
         if other != namespace and place.startswith(other + "/"):
@@ -1099,7 +1110,7 @@ def _namespace_of(location: str):
     """``(namespace, path)`` for an HTTP ``location``: the longest registered namespace it lies in, and the file's path
     inside it ("" for the namespace itself); None when it lies in none."""
     best = None
-    for namespace in _load_namespaces():
+    for namespace in _namespaces_read():
         if (location == namespace or location.startswith(namespace + "/")) and len(namespace) > len(best or ""):
             best = namespace
     return None if best is None else (best, location[len(best) + 1:])
@@ -1127,7 +1138,7 @@ def _require_publisher(namespace: str) -> str | None:
     caller = ic.caller().to_str()
     if caller == ANONYMOUS_PRINCIPAL:
         return json.dumps({"error": f"Unauthorized: not a publisher for namespace '{namespace}'"})
-    acl = _load_acl()
+    acl = _acl_read()
     ns_acl = acl.get(namespace, [])
     if caller in ns_acl:
         return None
@@ -1144,7 +1155,7 @@ def _require_approver() -> str | None:
     if ic.is_controller(ic.caller()):
         return None
     caller = ic.caller().to_str()
-    acl = _load_acl()
+    acl = _acl_read()
     if caller in acl.get(APPROVERS_NAMESPACE, []):
         return None
     return json.dumps({
@@ -1162,7 +1173,7 @@ def _require_approver() -> str | None:
 @query
 def list_namespaces() -> text:
     """Return JSON list of all namespaces with file counts and sizes."""
-    namespaces = _load_namespaces()
+    namespaces = _namespaces_read()
     result = []
     for ns_name, ns_info in namespaces.items():
         file_count, total_bytes = _listed_counts(ns_name, ns_info)
@@ -1536,7 +1547,7 @@ def get_extension_manifest(args: text) -> text:
 @query
 def get_stats() -> text:
     """Return overall registry statistics."""
-    namespaces = _load_namespaces()
+    namespaces = _namespaces_read()
     total_files = 0
     total_bytes = 0
     for ns_name, ns_info in namespaces.items():
@@ -1654,7 +1665,7 @@ def get_file_at_version(args: text) -> text:
 @query
 def get_acl() -> text:
     """Return the full publisher ACL: {namespace: [principal_str]}."""
-    return json.dumps(_load_acl())
+    return json.dumps(_acl_read())
 
 
 @query
@@ -2018,14 +2029,14 @@ def get_publisher_usage(args: text) -> text:
     principal = (json.loads(args).get("principal") or "").strip()
     if not principal:
         return json.dumps({"error": "principal is required"})
-    namespaces = sum(1 for info in _load_namespaces().values() if info.get("owner") == principal)
-    if principal in _load_acl().get(WILDCARD_NAMESPACE, []):
+    namespaces = sum(1 for info in _namespaces_read().values() if info.get("owner") == principal)
+    if principal in _acl_read().get(WILDCARD_NAMESPACE, []):
         limit = None
     else:
         own = _load_json(_registry_file("_publisher_limits.json"), {}).get(principal) or {}
         limit = {"namespaces": int(own.get("namespaces", PUBLISHER_NAMESPACES_MAX)),
                  "bytes": int(own.get("bytes", PUBLISHER_BYTES_MAX))}
-    pending = sum(1 for info in _load_namespaces().values() if not _indexed(info))
+    pending = sum(1 for info in _namespaces_read().values() if not _indexed(info))
     return json.dumps({"principal": principal, "namespaces": namespaces,
                        "bytes": int(_publisher_bytes().get(principal, 0)), "limit": limit,
                        "namespaces_not_counted_yet": pending})
@@ -2075,8 +2086,8 @@ def _delegated_grant_error(namespace: str, principal: str) -> str | None:
     # A codex is listed from `ext/<id>` and from `codex/<id>` alike (list_codices), so the two are one package.
     kinds = PACKAGE_KINDS if parts[0] in PACKAGE_KINDS else (parts[0],)
     roots = [f"{kind}/{parts[1]}" for kind in kinds]
-    acl = _load_acl()
-    for existing in set(_load_namespaces()) | set(acl):
+    acl = _acl_read()
+    for existing in set(_namespaces_read()) | set(acl):
         for root in roots:
             if (existing == root or existing.startswith(root + "/")) and principal not in acl.get(existing, []):
                 return f"'{root}' is already published by someone else"
@@ -2098,7 +2109,7 @@ def grant_publish(args: text) -> text:
     principal = params["principal"]
 
     if not ic.is_controller(ic.caller()):
-        if ic.caller().to_str() not in _load_acl().get(GRANTERS_NAMESPACE, []):
+        if ic.caller().to_str() not in _acl_read().get(GRANTERS_NAMESPACE, []):
             return json.dumps({"error": "Unauthorized: caller is not a controller or a granter"})
         err = _delegated_grant_error(namespace, principal)
         if err:

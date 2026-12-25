@@ -50,6 +50,14 @@ class TestTheSharedRecordsAreReadOnce(RegistryCase):
         changed["ext/a/1.0.0"]["owner"] = "changed after the save"
         self.assertEqual(_load_namespaces()["ext/a/1.0.0"]["owner"], "someone else")
 
+    def test_a_read_copies_neither_record(self):
+        self.write("ext/a/1.0.0", "frontend/a.js")
+        with mock.patch.object(_mod, "_copy_record", side_effect=AssertionError("copied a record to read it")):
+            got = json.loads(_mod.get_file(json.dumps({"namespace": "ext/a/1.0.0", "path": "frontend/a.js"})))
+            self.assertEqual(base64.b64decode(got["content_b64"]), b"x")
+            self.assertEqual(len(json.loads(_mod.list_files(json.dumps({"namespace": "ext/a/1.0.0"})))), 1)
+            json.loads(_mod.latest_version(json.dumps({"category": "ext", "item_id": "a"})))
+
     def test_an_upgrade_reads_the_files_again(self):
         self.write("ext/a/1.0.0", "frontend/a.js")
         kept = _load_namespaces()
