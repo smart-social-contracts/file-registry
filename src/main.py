@@ -400,6 +400,16 @@ CHUNK_WINDOW = 8  # how far ahead of the next expected chunk one may arrive; our
 UPLOADS_IN_PROGRESS_MAX = 32
 STAGING_MAX_AGE = 24 * 3600 * 1_000_000_000  # ns: a chunked upload not finished in a day is removed
 INDEX_BATCH = 10  # namespaces indexed per timer tick after an upgrade
+# What a name and the text kept with a file may be, written now (our longest path is 70 bytes in 6 parts, our longest
+# namespace 42 bytes in 4 parts), and what a namespace's index (_meta.json, its files and kept copies, which the
+# byte caps above do not count) may grow to: ours are at most 43 KB.
+PATH_BYTES_MAX, PATH_PARTS_MAX = 512, 32
+NAMESPACE_BYTES_MAX, NAMESPACE_PARTS_MAX = 128, 8
+PART_BYTES_MAX = 255  # one part of a path or namespace: what a file system takes as a name
+CONTENT_TYPE_MAX = 255
+NOTES_MAX = 4096
+PACKAGE_INDEX_BYTES_MAX, OTHER_INDEX_BYTES_MAX = 256 * 1024, 1024 * 1024
+_INDEX_ENTRY_BYTES = 300  # an index entry's fields besides its path and content type, as JSON, at most
 
 
 def _registry_file(name: str) -> str:
@@ -699,6 +709,9 @@ def _namespace_error(namespace: str, new: bool = False) -> str | None:
         return f"namespace '{namespace}' starts with '_', which the registry keeps for its own records"
     if new and _not_plain_text(namespace):
         return f"namespace {namespace[:200]!r} holds a control character or a lone surrogate"
+    if new and (len(namespace.encode("utf-8")) > NAMESPACE_BYTES_MAX or namespace.count("/") >= NAMESPACE_PARTS_MAX):
+        return (f"namespace '{namespace[:200]}' is longer than {NAMESPACE_BYTES_MAX} bytes or has more than "
+                f"{NAMESPACE_PARTS_MAX} parts")
     return None
 
 
@@ -717,6 +730,34 @@ def _path_error(path: str, new: bool = False) -> str | None:
                 "for its own records")
     if new and _not_plain_text(path):
         return f"path {path[:200]!r} holds a control character or a lone surrogate"
+    if new and (len(path.encode("utf-8")) > PATH_BYTES_MAX or len(segments) > PATH_PARTS_MAX
+                or any(len(part.encode("utf-8")) > PART_BYTES_MAX for part in segments)):
+        return (f"path '{path[:200]}' is longer than {PATH_BYTES_MAX} bytes, has more than {PATH_PARTS_MAX} parts or "
+                f"a part longer than {PART_BYTES_MAX} bytes")
+    return None
+
+
+def _content_type_error(content_type) -> str | None:
+    """Why ``content_type`` (as a write states it) cannot be kept with a file, or None: a MIME type, printable ASCII."""
+    if content_type is None:
+        return None
+    if (not isinstance(content_type, str) or len(content_type) > CONTENT_TYPE_MAX
+            or any(not 0x20 <= ord(ch) <= 0x7E for ch in content_type)):
+        return f"content_type must be a MIME type of at most {CONTENT_TYPE_MAX} printable ASCII characters"
+    return None
+
+
+def _index_refusal(namespace: str, meta: dict, path: str, content_type: str) -> str | None:
+    """A JSON refusal when writing ``path`` would grow ``namespace``'s index past what it may hold, else None (a
+    controller is not limited). The write adds an entry for the file and keeps the one it replaces as a copy."""
+    if ic.is_controller(ic.caller()):
+        return None
+    cap = PACKAGE_INDEX_BYTES_MAX if namespace.split("/")[0] in DELEGABLE_KINDS else OTHER_INDEX_BYTES_MAX
+    entry = len(json.dumps(path)) + len(json.dumps(content_type)) + _INDEX_ENTRY_BYTES
+    size = len(json.dumps(meta)) + 2 * entry
+    if size > cap:
+        return _limit_refusal(f"the index of namespace {namespace}, its files and their kept copies,", size, cap,
+                              "bytes", "delete files or old versions it no longer needs")
     return None
 
 
@@ -1513,11 +1554,15 @@ def store_file(args: text) -> text:
     namespace = params["namespace"]
     path = params["path"].lstrip("/")
     content_b64 = params["content_b64"]
-    content_type = params.get("content_type") or _guess_content_type(path)
+    stated_type = params.get("content_type") or None
 
     err = _write_target_error(namespace, path) or _require_publisher(namespace)
     if err:
         return err
+    problem = _content_type_error(stated_type)
+    if problem:
+        return json.dumps({"error": problem})
+    content_type = stated_type or _guess_content_type(path)
     how = "send it in chunks of at most that many bytes (store_file_chunk and finalize_chunked_file)"
     too_large = _too_large_to_hash("a file", _b64_size(content_b64), how)  # before it is decoded
     if too_large:
@@ -1537,6 +1582,9 @@ def store_file(args: text) -> text:
         return refused
     _index_namespace(namespace)  # one stored before the quotas is counted before its counts change
     meta = _load_meta(namespace)
+    refused = _index_refusal(namespace, meta, path, content_type)
+    if refused:
+        return refused
     refused, keep = _make_room(namespace, path, meta, len(content), caller_str)
     if refused:
         return refused
@@ -1829,6 +1877,9 @@ def set_namespace_approval(args: text) -> text:
         return json.dumps({
             "error": f"status must be one of: {', '.join(sorted(VALID_APPROVAL_STATUSES))}",
         })
+    notes = params.get("notes") or ""
+    if not isinstance(notes, str) or len(notes) > NOTES_MAX:
+        return json.dumps({"error": f"notes must be text of at most {NOTES_MAX} characters"})
 
     file_hashes = _current_file_hashes(namespace)
     if not file_hashes:
@@ -1840,7 +1891,6 @@ def set_namespace_approval(args: text) -> text:
     if refused:
         return json.dumps({"error": refused})
 
-    notes = params.get("notes") or ""
     caller_str = ic.caller().to_str()
     now = ic.time()
 
@@ -2036,11 +2086,15 @@ def store_file_chunk(args: text) -> text:
     chunk_index = int(params["chunk_index"])
     total_chunks = int(params["total_chunks"])
     data_b64 = params["data_b64"]
-    content_type = params.get("content_type") or _guess_content_type(path)
+    stated_type = params.get("content_type") or None
 
     err = _write_target_error(namespace, path) or _require_publisher(namespace)
     if err:
         return err
+    problem = _content_type_error(stated_type)
+    if problem:
+        return json.dumps({"error": problem})
+    content_type = stated_type or _guess_content_type(path)
     if total_chunks < 1 or not 0 <= chunk_index < total_chunks:
         return json.dumps({"error": f"chunk_index {chunk_index} is not one of the {total_chunks} chunks: "
                                     f"number them 0 to {max(total_chunks, 1) - 1}"})
@@ -2177,6 +2231,8 @@ def finalize_chunked_file(args: text) -> text:
     if not refused:
         _index_namespace(namespace)
         meta = _load_meta(namespace)
+        refused = _index_refusal(namespace, meta, path, st["content_type"] or _guess_content_type(path))
+    if not refused:
         refused, keep = _make_room(namespace, path, meta, st["size"], caller_str)
     if refused:
         _drop_staging(key)

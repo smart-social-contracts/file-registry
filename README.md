@@ -241,6 +241,12 @@ When a write would put a namespace over its bytes, its oldest kept copies go fir
 last); only its current files alone refuse a write. A namespace over a cap takes any delete, and no write that keeps
 it over.
 
+A namespace's index (`_meta.json`: each file and kept copy with its path, content type and hash) holds at most 256 KiB
+for a package namespace and 1 MiB for any other; the byte caps above count only the files. A write that would grow it
+past that is refused; a delete makes room. A file written now has a path of at most 512 bytes in at most 32 parts and
+a namespace of at most 128 bytes in at most 8 parts, each part at most 255 bytes; a `content_type` it states is a MIME
+type of at most 255 printable ASCII characters; an approval's `notes` are text of at most 4,096 characters.
+
 A publisher that is neither a controller nor on the `*` ACL creates at most 200 namespaces and has at most 100 MB
 written by it (each file and kept copy counts for whoever wrote it). `get_publisher_usage {principal}` (public)
 says what it has and may have; `set_publisher_limit` changes that for one principal.
