@@ -666,9 +666,17 @@ def _ensure_namespace_exists(namespace: str, caller_str: str):
 # ---------------------------------------------------------------------------
 
 # The registry keeps its own records under top-level names that start with "_" (_acl.json, _chunks/, …) and, inside
-# a namespace, in _meta.json and the __versions folder.
+# a namespace, in _meta.json and the __versions folder. A file written now may not take either name at any depth of
+# its path, so that no folder of a namespace holds what reads like another namespace's records; a file stored before
+# under such a name stays readable and deletable.
 NAMESPACE_META_FILE = "_meta.json"
 VERSIONS_FOLDER = "__versions"
+
+
+def _registered(namespace) -> bool:
+    """Whether ``namespace`` is a namespace of the registry, under exactly this name: the only names whose index the
+    registry reads, and the only ones an approval may be recorded for."""
+    return isinstance(namespace, str) and namespace in _load_namespaces()
 
 
 def _bad_segment(value: str) -> bool:
@@ -686,14 +694,19 @@ def _namespace_error(namespace: str) -> str | None:
     return None
 
 
-def _path_error(path: str) -> str | None:
-    """Why ``path`` cannot name a file inside a namespace, or None."""
+def _path_error(path: str, new: bool = False) -> str | None:
+    """Why ``path`` cannot name a file inside a namespace, or None. ``new``: for a file written now, which takes
+    neither of the registry's names at any depth (a read or a delete takes the names files were stored under)."""
     if not isinstance(path, str) or not path:
         return "path is empty"
     if _bad_segment(path):
         return f"path '{path}' has an empty, '.' or '..' segment"
-    if path == NAMESPACE_META_FILE or path.split("/")[0] == VERSIONS_FOLDER:
+    segments = path.split("/")
+    if path == NAMESPACE_META_FILE or segments[0] == VERSIONS_FOLDER:
         return f"path '{path}' is a name the registry keeps for itself"
+    if new and (NAMESPACE_META_FILE in segments or VERSIONS_FOLDER in segments):
+        return (f"path '{path}' has a part named {NAMESPACE_META_FILE} or {VERSIONS_FOLDER}, which the registry keeps "
+                "for its own records")
     return None
 
 
@@ -717,10 +730,13 @@ def _overlap_error(namespace: str, path: str) -> str | None:
 
 
 def _read_target_error(namespace, path=None) -> str | None:
-    """A JSON error when ``namespace`` (and ``path`` in it) cannot name something to read, or None: the names a write
-    may use, so the registry's own records (``_acl.json``, ``_chunks``, a namespace's ``_meta.json`` and ``__versions``)
-    and ``..`` segments are never read as files."""
+    """A JSON error when ``namespace`` (and ``path`` in it) cannot name something to read, or None: a registered
+    namespace, under exactly its name, and a path a file may have, so the registry's own records (``_acl.json``,
+    ``_chunks``, a namespace's ``_meta.json`` and ``__versions``) and ``..`` segments are never read as files, and no
+    folder of a namespace is read as a namespace of its own."""
     problem = _namespace_error(namespace) or (None if path is None else _path_error(path))
+    if not problem and not _registered(namespace):
+        problem = f"Not found: '{namespace}' is not a namespace of the registry"
     return json.dumps({"error": problem}) if problem else None
 
 
@@ -734,9 +750,9 @@ def _namespace_of(location: str):
     return None if best is None else (best, location[len(best) + 1:])
 
 
-def _write_target_error(namespace, path) -> str | None:
-    """A JSON error when a file may not be written or deleted at ``namespace``/``path``, or None."""
-    problem = _namespace_error(namespace) or _path_error(path) or _overlap_error(namespace, path)
+def _write_target_error(namespace, path, new: bool = True) -> str | None:
+    """A JSON error when a file may not be written (``new``) or deleted at ``namespace``/``path``, or None."""
+    problem = _namespace_error(namespace) or _path_error(path, new) or _overlap_error(namespace, path)
     return json.dumps({"error": problem}) if problem else None
 
 
@@ -815,6 +831,8 @@ def list_files(args: text) -> text:
     """
     params = json.loads(args)
     namespace = params["namespace"]
+    if not _namespace_error(namespace) and not _registered(namespace):
+        return json.dumps([])  # no namespace of the registry: no files
     refused = _read_target_error(namespace)
     if refused:
         return refused
@@ -1190,6 +1208,8 @@ def get_extension_manifest(args: text) -> text:
             return json.dumps({"error": f"No versions found for extension '{ext_id}'"})
 
     ns = f"{NS_PREFIX_EXT}{ext_id}/{version}"
+    if not _registered(ns):
+        return json.dumps({"error": f"manifest.json not found in {ns}"})
     try:
         with open(_file_path(ns, "manifest.json"), "r") as f:
             manifest = json.loads(f.read())
@@ -1232,6 +1252,9 @@ def list_file_versions(args: text) -> text:
     params = json.loads(args)
     namespace = params["namespace"]
     path = params["path"].lstrip("/")
+    refused = _read_target_error(namespace, path)
+    if refused:
+        return refused
 
     meta = _load_meta(namespace)
     file_info = meta.get("files", {}).get(path)
@@ -1275,6 +1298,9 @@ def get_file_at_version(args: text) -> text:
     namespace = params["namespace"]
     path = params["path"].lstrip("/")
     version = int(params["version"])
+    refused = _read_target_error(namespace, path)
+    if refused:
+        return refused
 
     meta = _load_meta(namespace)
     file_info = meta.get("files", {}).get(path)
@@ -1332,6 +1358,8 @@ def get_namespace_approval(args: text) -> text:
     namespace = (params.get("namespace") or "").strip()
     if not namespace:
         return json.dumps({"error": "namespace is required"})
+    if not _registered(namespace):
+        return json.dumps(_approval_get_payload(namespace, None))  # no namespace of the registry: never approved
 
     approvals = _load_approvals()
     return json.dumps(_approval_get_payload(namespace, approvals.get(namespace)))
@@ -1562,7 +1590,7 @@ def delete_file(args: text) -> text:
     namespace = params["namespace"]
     path = params["path"].lstrip("/")
 
-    err = _write_target_error(namespace, path) or _require_publisher(namespace)
+    err = _write_target_error(namespace, path, new=False) or _require_publisher(namespace)
     if err:
         return err
 
@@ -1778,6 +1806,9 @@ def set_namespace_approval(args: text) -> text:
     namespace = (params.get("namespace") or "").strip()
     if not namespace:
         return json.dumps({"error": "namespace is required"})
+    if not _registered(namespace):
+        return json.dumps({"error": f"'{namespace}' is not a namespace of the registry: an approval is recorded for "
+                                    "a namespace under exactly its name"})
 
     status = (params.get("status") or "").strip().lower()
     if status not in VALID_APPROVAL_STATUSES:

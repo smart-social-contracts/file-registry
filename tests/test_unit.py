@@ -652,8 +652,16 @@ class TestWriteTargets(unittest.TestCase):
         self.assertEqual(_load_namespaces(), {})
 
     def test_names_of_built_websites_and_python_packages_stay_allowed(self):
-        for path in ("_app/immutable/start.js", "pkg/__init__.py", "a/_meta.json", "x/__versions/y"):
+        for path in ("_app/immutable/start.js", "pkg/__init__.py", "a/_meta.json.txt", "x/__versions_y/z"):
             self.assertTrue(self._store("frontend/site/1.0.0", path)["ok"], path)
+
+    def test_a_new_file_takes_no_name_of_the_registrys_records_at_any_depth(self):
+        for path in ("a/_meta.json", "1.0.1/_meta.json", "x/__versions/y", "a/b/__versions"):
+            self._refused(self._store("frontend/site/1.0.0", path))
+            self._refused(json.loads(_mod.store_file_chunk(json.dumps({
+                "namespace": "frontend/site/1.0.0", "path": path, "chunk_index": 0, "total_chunks": 1,
+                "data_b64": base64.b64encode(b"x").decode()}))))
+        self.assertEqual(_load_namespaces(), {})
 
     def test_a_write_into_another_namespaces_folder_is_refused(self):
         self.assertTrue(self._store("ext/pkg/1.0.0", "backend/entry.py", b"one")["ok"])
@@ -952,6 +960,19 @@ class TestPackageCatalog(unittest.TestCase):
         self.assertIn("Invalid JSON", res["error"])
 
 
+def stored_before(root, namespace, path, content):
+    """A file as a registry from before the current name rules stored it: on disk and in its namespace's index."""
+    fp = os.path.join(root, namespace, path)
+    os.makedirs(os.path.dirname(fp), exist_ok=True)
+    with open(fp, "wb") as f:
+        f.write(content)
+    meta = _load_meta(namespace)
+    meta.setdefault("files", {})[path] = {"size": len(content), "content_type": "text/plain",
+                                          "sha256": hashlib.sha256(content).hexdigest(), "sha256_source": "registry",
+                                          "updated": 1, "current_version": 1, "history": []}
+    _save_meta(namespace, meta)
+
+
 class TestReadTargets(unittest.TestCase):
     """A read names a file as a write does: the registry's own records and '..' segments are never read as files."""
 
@@ -960,7 +981,7 @@ class TestReadTargets(unittest.TestCase):
         self._store = lambda namespace, path, content=b"x": TestWriteTargets._store(self, namespace, path, content)
         self.assertTrue(self._store("ext/a/1.0.0", "manifest.json", b'{"name": "a"}')["ok"])
         self.assertTrue(self._store("ext/a/1.0.0", "frontend/_app/start.js", b"js")["ok"])
-        self.assertTrue(self._store("ext/a/1.0.0", "docs/_meta.json", b"theirs")["ok"])
+        stored_before(self.tmpdir, "ext/a/1.0.0", "docs/_meta.json", b"theirs")
         _save_acl({"ext/a/1.0.0": ["someone"]})
         os.makedirs(_mod.CHUNKS_DIR, exist_ok=True)
         with open(os.path.join(_mod.CHUNKS_DIR, "upload_0000"), "wb") as f:

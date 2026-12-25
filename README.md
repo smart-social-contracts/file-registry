@@ -141,7 +141,14 @@ https://{canister_id}.icp0.io/{namespace}/{path}
 `{namespace}` is the longest namespace holding files that the URL starts with, so `/ext/agora/1.0.0/manifest.json`
 is `manifest.json` of `ext/agora/1.0.0`. `/{namespace}/` lists its files. Reads take the names writes take: the
 registry's own records (`_acl.json`, `_chunks/`, a namespace's `_meta.json` and `__versions/`) and `..` segments are
-not served, over HTTP or by `get_file`, `get_file_size`, `get_file_chunk` and `list_files`.
+not served, over HTTP or by `get_file`, `get_file_size`, `get_file_chunk`, `list_files`, `list_file_versions` and
+`get_file_at_version`.
+
+A read or an approval takes a namespace of the registry under exactly its registered name: a folder of a namespace
+(`ext/agora/1.0.0/docs`) is no namespace of its own, `list_files` lists nothing for it and the other reads answer
+"not a namespace of the registry", and `set_namespace_approval` refuses any other spelling (`ext/agora/1.0.0/`).
+A file written now takes neither `_meta.json` nor `__versions` as any part of its path; one stored under such a name
+before stays readable and deletable.
 
 With CORS headers — suitable for:
 ```html
