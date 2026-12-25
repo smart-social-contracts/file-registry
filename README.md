@@ -154,6 +154,11 @@ registry's own records (`_acl.json`, `_chunks/`, a namespace's `_meta.json` and 
 not served, over HTTP or by `get_file`, `get_file_size`, `get_file_chunk`, `list_files`, `list_file_versions` and
 `get_file_at_version`.
 
+One reply carries at most 2,000,000 bytes of a file over HTTP and 1,500,000 by `get_file` and `get_file_at_version`
+(their reply is base64): a larger file is answered with a sentence (HTTP 413) before it is read, and is read in pieces
+with `get_file_chunk`. Every HTTP request is answered by `http_request_update`, an update the registry pays for;
+serving files from certified queries instead is a later change.
+
 A read or an approval takes a namespace of the registry under exactly its registered name: a folder of a namespace
 (`ext/agora/1.0.0/docs`) is no namespace of its own, `list_files` lists nothing for it and the other reads answer
 "not a namespace of the registry", and `set_namespace_approval` refuses any other spelling (`ext/agora/1.0.0/`).

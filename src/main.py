@@ -412,6 +412,14 @@ PACKAGE_INDEX_BYTES_MAX, OTHER_INDEX_BYTES_MAX = 256 * 1024, 1024 * 1024
 # A package's manifest.json, written now (ours are at most 9,702 bytes), and one page of a catalogue listing as JSON.
 MANIFEST_BYTES_MAX = 64 * 1024
 LISTING_BYTES_MAX = 512 * 1024
+# What one reply carries of a file, under the 2 MiB a reply may be: an HTTP body, and get_file's content in base64.
+HTTP_BODY_MAX = 2_000_000
+GET_FILE_MAX = 1_500_000
+
+
+def _too_large_to_return(where: str, size: int, cap: int, what: str) -> str:
+    return json.dumps({"error": f"{where} is {size:,} bytes, more than {what} carries ({cap:,}): read it in pieces "
+                                "with get_file_chunk"})
 _INDEX_ENTRY_BYTES = 300  # an index entry's fields besides its path and content type, as JSON, at most
 
 
@@ -985,6 +993,9 @@ def get_file(args: text) -> text:
         return refused
     fp = _file_path(namespace, path)
     try:
+        size = os.path.getsize(fp)
+        if size > GET_FILE_MAX:  # before it is read
+            return _too_large_to_return(f"{namespace}/{path}", size, GET_FILE_MAX, "get_file")
         with open(fp, "rb") as f:
             content = f.read()
     except FileNotFoundError:
@@ -1478,6 +1489,10 @@ def get_file_at_version(args: text) -> text:
         fp = _version_file(namespace, path, version)
 
     try:
+        size = os.path.getsize(fp)
+        if size > GET_FILE_MAX:  # before it is read
+            return _too_large_to_return(f"version {version} of {namespace}/{path}", size, GET_FILE_MAX,
+                                        "get_file_at_version")
         with open(fp, "rb") as f:
             content = f.read()
     except FileNotFoundError:
@@ -2539,9 +2554,13 @@ def _handle_http(req: dict) -> dict:
 
     fp = _file_path(namespace, file_path)
     try:
+        size = os.path.getsize(fp)
+        if size > HTTP_BODY_MAX:  # before it is read
+            body = _too_large_to_return(f"{namespace}/{file_path}", size, HTTP_BODY_MAX, "one HTTP reply").encode()
+            return _http_response(413, body, "application/json")
         with open(fp, "rb") as f:
             content = f.read()
-    except FileNotFoundError:
+    except (FileNotFoundError, IsADirectoryError):
         body = json.dumps({"error": f"Not found: {namespace}/{file_path}"}).encode()
         return _http_response(404, body, "application/json")
 
