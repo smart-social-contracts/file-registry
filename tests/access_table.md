@@ -33,7 +33,9 @@ same method with other arguments.
 | list_files_icc | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | the same read for canisters |
 | get_file_chunk_icc | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | the same read for canisters |
 | list_extensions | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | public package catalog |
+| list_extensions_page | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | public package catalog, a page at a time |
 | list_codices | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | public package catalog |
+| list_codices_page | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | public package catalog, a page at a time |
 | latest_version | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | public package catalog |
 | get_extension_manifest | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | public package catalog |
 | get_stats | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed | public |

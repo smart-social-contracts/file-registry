@@ -409,6 +409,9 @@ PART_BYTES_MAX = 255  # one part of a path or namespace: what a file system take
 CONTENT_TYPE_MAX = 255
 NOTES_MAX = 4096
 PACKAGE_INDEX_BYTES_MAX, OTHER_INDEX_BYTES_MAX = 256 * 1024, 1024 * 1024
+# A package's manifest.json, written now (ours are at most 9,702 bytes), and one page of a catalogue listing as JSON.
+MANIFEST_BYTES_MAX = 64 * 1024
+LISTING_BYTES_MAX = 512 * 1024
 _INDEX_ENTRY_BYTES = 300  # an index entry's fields besides its path and content type, as JSON, at most
 
 
@@ -571,6 +574,53 @@ def _catalog_manifests() -> dict:
     return _load_json(_registry_file("_catalog.json"), {}).get("manifests", {})
 
 
+# The manifest fields a listing shows, each bounded: what the realm's package pages and the marketplace read from
+# list_extensions (a package's whole manifest is get_extension_manifest's). Text is cut at its bound.
+_LISTED_TEXT = {"name": 128, "version": 64, "kind": 32, "author": 128, "icon": 64, "sidebar_label": 128,
+                "short_description": 280, "description": 1000, "repository": 512, "doc_url": 512, "license": 64,
+                "url_path": 256}
+_LISTED_CATEGORIES, _LISTED_CATEGORY_CHARS = 16, 64
+
+
+def _manifest_summary(manifest) -> dict:
+    """The fields of ``manifest`` a listing shows, bounded (_LISTED_TEXT); others are left out."""
+    if not isinstance(manifest, dict):
+        return {}
+    summary = {}
+    for key, bound in _LISTED_TEXT.items():
+        value = manifest.get(key)
+        if isinstance(value, str):
+            summary[key] = value[:bound]
+        elif value is None and key in manifest and key == "url_path":
+            summary[key] = None  # a page-less extension says so
+    if isinstance(manifest.get("show_in_sidebar"), bool):
+        summary["show_in_sidebar"] = manifest["show_in_sidebar"]
+    price = manifest.get("price_e8s")
+    if isinstance(price, int) and not isinstance(price, bool) and 0 <= price < 2 ** 64:
+        summary["price_e8s"] = price
+    categories = manifest.get("categories")
+    if isinstance(categories, list):
+        summary["categories"] = [c[:_LISTED_CATEGORY_CHARS] for c in categories if isinstance(c, str)][
+            :_LISTED_CATEGORIES]
+    return summary
+
+
+def _page(entries: list, key: str, after: str) -> tuple:
+    """``(page, next)``: of ``entries`` (sorted by ``key``), those after ``after``, as many as fit in LISTING_BYTES_MAX
+    bytes of JSON (one at least), and the ``after`` that gives the next page, or None when there is none."""
+    budget = LISTING_BYTES_MAX
+    page, size = [], 2
+    for entry in entries:
+        if after and entry[key] <= after:
+            continue
+        cost = len(json.dumps(entry)) + 2
+        if page and size + cost > budget:
+            return page, page[-1][key]
+        page.append(entry)
+        size += cost
+    return page, None
+
+
 def _record_namespace(namespace: str, meta, manifest_changed: bool) -> None:
     """Keep what the listings read of ``namespace`` after a write: its counts from its index ``meta`` (None when the
     namespace is gone), and its manifest when ``manifest_changed``."""
@@ -586,7 +636,7 @@ def _record_namespace(namespace: str, meta, manifest_changed: bool) -> None:
         if manifest is None:
             manifests.pop(namespace, None)
         else:
-            manifests[namespace] = manifest
+            manifests[namespace] = _manifest_summary(manifest)
         _save_json(_registry_file("_catalog.json"), catalog)
 
 
@@ -744,6 +794,15 @@ def _content_type_error(content_type) -> str | None:
     if (not isinstance(content_type, str) or len(content_type) > CONTENT_TYPE_MAX
             or any(not 0x20 <= ord(ch) <= 0x7E for ch in content_type)):
         return f"content_type must be a MIME type of at most {CONTENT_TYPE_MAX} printable ASCII characters"
+    return None
+
+
+def _manifest_refusal(namespace: str, path: str, size: int) -> str | None:
+    """A JSON refusal when ``size`` bytes are more than a package's manifest.json may have, else None: what the
+    catalogue, the digest and get_extension_manifest read whole. Everyone is held to it."""
+    if path == "manifest.json" and namespace.split("/")[0] in DELEGABLE_KINDS and size > MANIFEST_BYTES_MAX:
+        return json.dumps({"error": f"a package's manifest.json is at most {MANIFEST_BYTES_MAX:,} bytes; this one "
+                                    f"would be {size:,}: keep long texts in files of the package"})
     return None
 
 
@@ -1079,11 +1138,14 @@ def _parse_semver(version_str: str) -> tuple:
 
 
 def _read_manifest(namespace: str):
-    """The parsed manifest.json of a namespace, or None if absent/invalid."""
+    """The parsed manifest.json of a namespace, or None if absent/invalid. One over MANIFEST_BYTES_MAX (stored before
+    the bound) is not read: {}, a package with nothing to show."""
     try:
+        if os.path.getsize(_file_path(namespace, "manifest.json")) > MANIFEST_BYTES_MAX:
+            return {}
         with open(_file_path(namespace, "manifest.json"), "r") as f:
             manifest = json.loads(f.read())
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    except (FileNotFoundError, json.JSONDecodeError, OSError, UnicodeDecodeError, RecursionError):
         return None
     return manifest if isinstance(manifest, dict) else None
 
@@ -1098,10 +1160,13 @@ def _listed_counts(namespace: str, info: dict) -> tuple:
 
 
 def _listed_manifest(namespace: str, namespaces: dict, manifests: dict):
-    """The manifest a listing shows for ``namespace``: as kept in the catalog, or read for one not indexed yet."""
+    """The manifest a listing shows for ``namespace``, bounded: as kept in the catalog (a whole manifest, kept before
+    the catalog kept summaries, is summarised here), or read for one not indexed yet. None: no package."""
     if _indexed(namespaces.get(namespace, {})):
-        return manifests.get(namespace)
-    return _read_manifest(namespace)
+        manifest = manifests.get(namespace)
+    else:
+        manifest = _read_manifest(namespace)
+    return None if manifest is None else _manifest_summary(manifest)
 
 
 def _package_versions(namespaces: dict, prefix: str) -> list:
@@ -1137,14 +1202,35 @@ def _split_package_namespace(ns_name: str, prefix: str):
     return parts[0], parts[1]
 
 
+def _after_of(args: str) -> str:
+    try:
+        after = json.loads(args or "{}").get("after") or ""
+    except (ValueError, AttributeError):
+        after = ""
+    return after if isinstance(after, str) else ""
+
+
 @query
 def list_extensions() -> text:
-    """List every extension package with its versions.
+    """List the extension packages with their versions, by ext_id: the first page, at most LISTING_BYTES_MAX bytes,
+    which holds every package of a registry of our size; list_extensions_page gives the next ones.
 
     Returns JSON: [{"ext_id": str, "versions": [str], "latest": str,
                     "manifest": dict|null}, ...]
-    `manifest` is the latest version's manifest.json.
+    `manifest` is the latest version's manifest.json, its listed fields only (_manifest_summary).
     """
+    return json.dumps(_page(_extension_entries(), "ext_id", "")[0])
+
+
+@query
+def list_extensions_page(args: text) -> text:
+    """A page of list_extensions. Args (JSON): {"after": str} (an ext_id, or "" for the first page).
+    Returns JSON: {"items": [as list_extensions], "next": str|null}: "next" is the "after" of the next page."""
+    items, after = _page(_extension_entries(), "ext_id", _after_of(args))
+    return json.dumps({"items": items, "next": after})
+
+
+def _extension_entries() -> list:
     namespaces = _load_namespaces()
     manifests = _catalog_manifests()
     extensions = {}
@@ -1165,12 +1251,13 @@ def list_extensions() -> text:
         info["latest"] = latest
         info["manifest"] = _listed_manifest(f"{NS_PREFIX_EXT}{ext_id}/{latest}", namespaces, manifests)
         result.append(info)
-    return json.dumps(result)
+    return result
 
 
 @query
 def list_codices() -> text:
-    """List every codex package with its versions.
+    """List the codex packages with their versions, by codex_id: the first page, at most LISTING_BYTES_MAX bytes;
+    list_codices_page gives the next ones.
 
     Covers both namespace conventions:
       - `ext/{codex_id}/{version}` whose manifest declares "kind": "codex"
@@ -1181,6 +1268,18 @@ def list_codices() -> text:
                     "namespace_prefix": "ext"|"codex"}, ...]
     `namespace_prefix` is that of the latest version — what clients should read.
     """
+    return json.dumps(_page(_codex_entries(), "codex_id", "")[0])
+
+
+@query
+def list_codices_page(args: text) -> text:
+    """A page of list_codices. Args (JSON): {"after": str} (a codex_id, or "" for the first page).
+    Returns JSON: {"items": [as list_codices], "next": str|null}: "next" is the "after" of the next page."""
+    items, after = _page(_codex_entries(), "codex_id", _after_of(args))
+    return json.dumps({"items": items, "next": after})
+
+
+def _codex_entries() -> list:
     namespaces = _load_namespaces()
     manifests = _catalog_manifests()
     codices = {}
@@ -1213,7 +1312,7 @@ def list_codices() -> text:
         info["latest"] = latest
         info["namespace_prefix"] = info.pop("_prefixes")[latest]
         result.append(info)
-    return json.dumps(result)
+    return result
 
 
 @query
@@ -1261,6 +1360,13 @@ def get_extension_manifest(args: text) -> text:
     ns = f"{NS_PREFIX_EXT}{ext_id}/{version}"
     if not _registered(ns):
         return json.dumps({"error": f"manifest.json not found in {ns}"})
+    try:
+        size = os.path.getsize(_file_path(ns, "manifest.json"))
+    except OSError:
+        size = 0
+    if size > MANIFEST_BYTES_MAX:
+        return json.dumps({"error": f"manifest.json in {ns} is {size:,} bytes, more than the {MANIFEST_BYTES_MAX:,} a "
+                                    "manifest may have: read it with get_file_chunk"})
     try:
         with open(_file_path(ns, "manifest.json"), "r") as f:
             manifest = json.loads(f.read())
@@ -1468,8 +1574,15 @@ def _package_digest(namespace: str) -> Tuple[str | None, str | None]:
     if "manifest.json" not in files:
         return None, f"{namespace} holds no manifest.json, so no package"
     try:
+        size = os.path.getsize(_file_path(namespace, "manifest.json"))
+    except OSError:
+        size = 0
+    if size > MANIFEST_BYTES_MAX:
+        return None, (f"{namespace}/manifest.json is {size:,} bytes, more than the {MANIFEST_BYTES_MAX:,} a manifest "
+                      "may have: publish it again, smaller")
+    try:
         with open(_file_path(namespace, "manifest.json"), "rb") as f:
-            manifest = json.loads(f.read(PACKAGE_BYTES_MAX + 1))
+            manifest = json.loads(f.read(MANIFEST_BYTES_MAX + 1))
     except (OSError, ValueError, RecursionError):
         return None, f"{namespace}/manifest.json is not JSON"
     if not isinstance(manifest, dict):
@@ -1572,7 +1685,7 @@ def store_file(args: text) -> text:
         content = base64.b64decode(content_b64)
     except Exception as e:
         return json.dumps({"error": f"Invalid base64: {e}"})
-    too_large = _too_large_to_hash("a file", len(content), how)
+    too_large = _too_large_to_hash("a file", len(content), how) or _manifest_refusal(namespace, path, len(content))
     if too_large:
         return too_large
 
@@ -2144,8 +2257,9 @@ def store_file_chunk(args: text) -> text:
     if chunk_index > st["next"] + CHUNK_WINDOW:
         return json.dumps({"error": f"chunk {chunk_index} is more than {CHUNK_WINDOW} ahead of chunk {st['next']}, "
                                     "the next one expected: send the chunks in order"})
-    refused = _upload_refusal(namespace, path, st["size"] + st.get("staged_bytes", 0) + len(data),
-                              ic.caller().to_str())
+    so_far = st["size"] + st.get("staged_bytes", 0) + len(data)
+    refused = _manifest_refusal(namespace, path, so_far) or _upload_refusal(namespace, path, so_far,
+                                                                            ic.caller().to_str())
     if refused:
         _drop_staging(key)
         return refused
@@ -2219,6 +2333,10 @@ def finalize_chunked_file(args: text) -> text:
         _active_uploads.pop(key, None)
         return json.dumps({"error": f"Assembly file missing for {namespace}/{path}"})
 
+    refused = _manifest_refusal(namespace, path, st["size"])
+    if refused:
+        _drop_staging(key)
+        return refused
     sha256 = st["hash"].hexdigest()
     stated = str(params.get("sha256") or "").strip().lower()
     if stated and stated != sha256:
@@ -2321,11 +2439,42 @@ def _http_response(status: int, body: bytes, content_type: str, extra_headers=No
     }
 
 
+_URL_SAFE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+
+
+def _percent_decode(value: str) -> str:
+    out, i = bytearray(), 0
+    while i < len(value):
+        ch = value[i]
+        if ch == "%" and len(value) - i >= 3 and all(c in "0123456789abcdefABCDEF" for c in value[i + 1:i + 3]):
+            out.append(int(value[i + 1:i + 3], 16))
+            i += 3
+            continue
+        out.extend(b" " if ch == "+" else ch.encode("utf-8"))
+        i += 1
+    return out.decode("utf-8", "replace")
+
+
+def _percent_encode(value: str) -> str:
+    return "".join(ch if ch in _URL_SAFE else "".join(f"%{b:02X}" for b in ch.encode("utf-8", "replace"))
+                   for ch in value)
+
+
+def _query_value(query: str, name: str) -> str:
+    """The value of ``name`` in a URL's query string, decoded, or ""."""
+    for pair in query.split("&"):
+        key, _, value = pair.partition("=")
+        if _percent_decode(key) == name:
+            return _percent_decode(value)
+    return ""
+
+
 def _handle_http(req: dict) -> dict:
     """Shared logic for http_request and http_request_update."""
     method = req["method"].upper()
     url = req["url"]
     path = url.split("?")[0].lstrip("/")
+    query = url.split("?", 1)[1] if "?" in url else ""
 
     if method == "OPTIONS":
         return _http_response(204, b"", "text/plain")
@@ -2334,13 +2483,15 @@ def _handle_http(req: dict) -> dict:
         body = list_namespaces().encode("utf-8")
         return _http_response(200, body, "application/json")
 
-    # Catalog routes the realm package manager fetches. These are not files.
-    if path == "api/extensions":
-        body = list_extensions().encode("utf-8")
-        return _http_response(200, body, "application/json")
-    if path == "api/codices":
-        body = list_codices().encode("utf-8")
-        return _http_response(200, body, "application/json")
+    # Catalog routes the realm package manager fetches. These are not files. A page at a time, by id: ?after=<id> gives
+    # the page after <id>, and X-Next-After the after of the next page while there is one.
+    if path in ("api/extensions", "api/codices"):
+        entries, key = (_extension_entries(), "ext_id") if path == "api/extensions" else (_codex_entries(), "codex_id")
+        items, after = _page(entries, key, _query_value(query, "after"))
+        headers = [("Access-Control-Expose-Headers", "X-Next-After")]
+        if after is not None:
+            headers.append(("X-Next-After", _percent_encode(after)))
+        return _http_response(200, json.dumps(items).encode("utf-8"), "application/json", headers)
 
     found = _namespace_of(path.rstrip("/"))
     refused = (json.dumps({"error": f"Not found: {path}"}) if found is None

@@ -53,10 +53,20 @@ is never resolved as latest. (Issue [#3](https://github.com/smart-social-contrac
 
 | Method | Args | Returns |
 |---|---|---|
-| `list_extensions()` | — | `[{ext_id, versions, latest, manifest}]` — `manifest` is the latest version's |
-| `list_codices()` | — | `[{codex_id, versions, latest, namespace_prefix}]` — `ext/…` packages whose manifest has `"kind": "codex"`, plus legacy `codex/…` |
+| `list_extensions()` | — | `[{ext_id, versions, latest, manifest}]` by `ext_id`, the first page (see below) — `manifest` is the latest version's listed fields |
+| `list_extensions_page(args)` | `{after}` | `{items: [as list_extensions], next}` — the page after the `ext_id` `after` (`""` for the first); `next` is the `after` of the next page, `null` at the end |
+| `list_codices()` | — | `[{codex_id, versions, latest, namespace_prefix}]` by `codex_id`, the first page — `ext/…` packages whose manifest has `"kind": "codex"`, plus legacy `codex/…` |
+| `list_codices_page(args)` | `{after}` | `{items: [as list_codices], next}`, as `list_extensions_page` |
 | `latest_version(args)` | `{category: "ext"\|"codex", item_id}` | `{latest, namespace}` |
-| `get_extension_manifest(args)` | `{ext_id, version?}` | the manifest plus `_version` and `_namespace`; `version` null or `"latest"` picks the highest |
+| `get_extension_manifest(args)` | `{ext_id, version?}` | the whole manifest plus `_version` and `_namespace`; `version` null or `"latest"` picks the highest |
+
+A package's `manifest.json` is at most 64 KiB when it is written. A listing shows of each manifest only these fields,
+text cut at its bound: `name`, `version`, `kind`, `author`, `icon`, `sidebar_label`, `short_description`,
+`description` (1,000 characters), `repository`, `doc_url`, `license`, `url_path`, `show_in_sidebar`, `price_e8s` and
+`categories` (16); a manifest stored before over 64 KiB is listed with none. A listing comes a page of at most 512 KiB
+at a time, by id: `list_extensions()` and `GET /api/extensions` give the first page in the shape they always had, which
+holds every package of a registry of our size; `list_extensions_page {after}`, and `GET /api/extensions?after=<id>`
+with the next `after` in the `X-Next-After` header, give the others. `list_codices` and `/api/codices` alike.
 
 ### Authenticated updates (publisher or controller)
 | Method | Args | Description |
