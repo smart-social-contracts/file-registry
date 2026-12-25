@@ -11,6 +11,7 @@ from tests.test_approval_digest import RegistryCase
 from tests.test_unit import _load_meta, _load_namespaces, _mock_ic, _mod, _save_acl
 
 ALICE = "alice-principal"  # the publisher a package is handed over from (as a test names it)
+NEW_OWNER = "2eqns-rmzes-7npxw-dxpw2-qdy2s-mw6ix-svdo2-oya7o-a6ldc-sqgwh-bqe"  # another, longer canonical text
 BOB = "vqmfn-utxao-c3vg7-otgyx-e4n2l-qh7j2-qreph-tpaly-xfgfn-vxqnr-wae"  # the new owner, in canonical text
 GRANTER = "marketplace-canister"
 MANIFEST = b'{"id": "pkg", "version": "1.0.0"}'
@@ -152,6 +153,33 @@ class TestAHandOverIsAllOrNothing(HandOverCase):
     def test_only_a_granter_or_a_controller_hands_over(self):
         for caller in (ALICE, BOB, "stranger"):
             self.refused("Unauthorized", caller=caller)
+
+
+class TestCanonicalPrincipalText(unittest.TestCase):
+    """The check needs neither base32 nor binascii, which the canister's Python lacks."""
+
+    def test_canonical_text_is_recognised_without_base32_or_binascii(self):
+        import binascii
+        from unittest import mock
+
+        def missing(*args, **kwargs):
+            raise AttributeError("not in the canister's Python")
+
+        with mock.patch.object(base64, "b32decode", missing), mock.patch.object(base64, "b32encode", missing), \
+                mock.patch.object(binascii, "crc32", missing):
+            for text in ("aaaaa-aa", "2vxsx-fae", "rrkah-fqaaa-aaaaa-aaaaq-cai", BOB, NEW_OWNER):
+                self.assertTrue(_mod._canonical_principal(text), text)
+            for text in (BOB.upper(), BOB.replace("-", ""), BOB.replace("-", "--", 1), "-" + BOB, BOB + "-",
+                         BOB[:-1] + ("a" if BOB[-1] != "a" else "b"), "aaaaa-ab", "aaaaa-a", "aaaaa-aa1", "a", "", "*",
+                         None, 7, "aaaaa-aa-aaaaa-aaaaa-aaaaa-aaaaa-aaaaa-aaaaa-aaaaa-aaaaa-aaaaa-aaaaa-aa"):
+                self.assertFalse(_mod._canonical_principal(text), text)
+
+    def test_the_checksum_is_the_ieee_crc32(self):
+        import binascii
+
+        for data in (b"", b"a", b"123456789", bytes(range(256))):
+            self.assertEqual(_mod._crc32(data), binascii.crc32(data) & 0xFFFFFFFF)
+        self.assertEqual(_mod._crc32(b"123456789"), 0xCBF43926)
 
 
 if __name__ == "__main__":

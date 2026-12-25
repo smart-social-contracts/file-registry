@@ -19,7 +19,6 @@ Storage layout (persistent filesystem, survives upgrades):
 """
 
 import base64
-import binascii
 import hashlib
 import json
 import os
@@ -2217,21 +2216,49 @@ def revoke_publish(args: text) -> text:
     return json.dumps({"ok": True, "namespace": namespace, "principal": principal})
 
 
+_BASE32_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567"
+
+
+def _crc32(data: bytes) -> int:
+    """The CRC-32 (IEEE) of ``data``, in plain Python: the canister's Python has no complete binascii."""
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0xEDB88320 if crc & 1 else 0)
+    return crc ^ 0xFFFFFFFF
+
+
 def _canonical_principal(text) -> bool:
     """Whether ``text`` is a principal in its canonical text form: the base32 of a CRC-32 and at most 29 bytes, in
-    groups of five lowercase letters and digits joined by dashes."""
+    groups of five lowercase letters and digits joined by dashes. Plain Python, as the canister's Python can neither
+    decode base32 nor compute a CRC-32 through binascii."""
     if not isinstance(text, str) or not text or len(text) > 63:
         return False
     raw = text.replace("-", "")
-    if raw != raw.lower():
+    if not raw or any(ch not in _BASE32_ALPHABET for ch in raw):
         return False
-    try:
-        data = base64.b32decode(raw.upper() + "=" * (-len(raw) % 8))
-    except (ValueError, binascii.Error):
+    value = bits = 0
+    data = bytearray()
+    for ch in raw:
+        value = ((value << 5) | _BASE32_ALPHABET.index(ch)) & 0x1FFF
+        bits += 5
+        if bits >= 8:
+            bits -= 8
+            data.append((value >> bits) & 0xFF)
+    if not 4 <= len(data) <= 33 or int.from_bytes(bytes(data[:4]), "big") != _crc32(bytes(data[4:])):
         return False
-    if not 4 <= len(data) <= 33 or int.from_bytes(data[:4], "big") != binascii.crc32(data[4:]) & 0xFFFFFFFF:
-        return False
-    encoded = base64.b32encode(data).decode("ascii").lower().rstrip("=")
+    value = bits = 0
+    encoded = []
+    for byte in data:
+        value = ((value << 8) | byte) & 0x1FFF
+        bits += 8
+        while bits >= 5:
+            bits -= 5
+            encoded.append(_BASE32_ALPHABET[(value >> bits) & 31])
+    if bits:
+        encoded.append(_BASE32_ALPHABET[(value << (5 - bits)) & 31])
+    encoded = "".join(encoded)
     return "-".join(encoded[k:k + 5] for k in range(0, len(encoded), 5)) == text
 
 
