@@ -117,9 +117,11 @@ def upload_single(canister_id: str, namespace: str, path: str,
         # The registry refuses the file, storing nothing, when what it received is not this file
         payload = json.dumps({"namespace": namespace, "path": path, "sha256": local_sha256})
         result = {"again": True}
-        while result.get("again"):
+        for _round in range(num_chunks + 1):  # it appends one chunk at least per call
             raw = icp_call(canister_id, "finalize_chunked_file", payload, network)
             result = json.loads(raw)
+            if not result.get("again"):
+                break
         if "error" in result:
             print(f"  finalize FAILED: {result['error']}")
             return False

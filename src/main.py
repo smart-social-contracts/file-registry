@@ -847,10 +847,18 @@ def _overlap_error(namespace: str, path: str) -> str | None:
             return f"'{place}' lies inside namespace '{other}'"
     if namespace in namespaces:
         return None
-    for other in namespaces:
-        if other.startswith(namespace + "/") and _load_meta(other).get("files"):
+    for other, info in namespaces.items():
+        if other.startswith(namespace + "/") and _holds_files(other, info):
             return f"namespace '{namespace}' would contain namespace '{other}'"
     return None
+
+
+def _holds_files(namespace: str, info: dict) -> bool:
+    """Whether ``namespace`` holds files: from the count its entry keeps, so that no index is read for a name a caller
+    may not even write; its index only for one not indexed yet (right after an upgrade)."""
+    if _indexed(info):
+        return int(info.get("file_count", 0) or 0) > 0
+    return bool(_load_meta(namespace).get("files"))
 
 
 def _read_target_error(namespace, path=None) -> str | None:

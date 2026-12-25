@@ -102,6 +102,13 @@ class TestTheUploaderChecksWhatTheRegistryHolds(unittest.TestCase):
         ok, _calls = self.run_upload(data, registry("0" * 64))
         self.assertFalse(ok)
 
+    def test_a_finalize_that_keeps_answering_again_is_called_at_most_once_per_chunk(self):
+        data = b"x" * (upload_file.CHUNK_SIZE * 2 + 1)  # 3 chunks
+        ok, calls = self.run_upload(data, lambda m, p: {"ok": True} if m == "store_file_chunk" else {
+            "error": "Not finished yet", "again": True})
+        self.assertFalse(ok)
+        self.assertEqual(sum(1 for method, _ in calls if method == "finalize_chunked_file"), 4)
+
     def test_a_single_call_upload_fails_on_another_sha256(self):
         data = b"small"
         ok, _ = self.run_upload(data, lambda m, p: {"ok": True, "sha256": hashlib.sha256(data).hexdigest()})

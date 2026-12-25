@@ -73,6 +73,29 @@ class TestAFolderIsNoNamespace(RegistryCase):
         self.assertNotIn("1.0.1/_meta.json", _load_meta(OUTER)["files"])
 
 
+class TestANameCheckReadsNoIndex(RegistryCase):
+
+    def test_a_write_refused_for_its_caller_reads_no_namespaces_index(self):
+        for n in range(20):
+            self.store(f"ext/n{n}/1.0.0", "manifest.json", b"{}")
+        loaded = []
+        real = _mod._load_meta
+
+        def counting(namespace):
+            loaded.append(namespace)
+            return real(namespace)
+
+        _mod._load_meta = counting
+        try:
+            _mock_ic.set_caller("2vxsx-fae")  # anonymous
+            reply = json.loads(_mod.store_file(json.dumps({"namespace": "ext", "path": "x",
+                                                            "content_b64": base64.b64encode(b"x").decode()})))
+        finally:
+            _mod._load_meta = real
+        self.assertIn("would contain namespace", reply["error"])
+        self.assertEqual(loaded, [])
+
+
 class TestOneKeyPerNamespace(RegistryCase):
 
     def test_an_approval_is_kept_under_the_registered_name_only(self):
