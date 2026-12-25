@@ -7,8 +7,15 @@ build: build-backend build-frontend
 
 # Build the Basilisk backend WASM. icp-cli's prebuilt recipe then installs
 # the artifact at .basilisk/ic_file_registry/ic_file_registry.wasm.
+# On the CPython template pinned in scripts/basilisk_template.py (fetched once into the cache), so that a
+# commit gives the same wasm here as in a release; basilisk would otherwise take whatever template it finds.
+# PYTHONHASHSEED=0: basilisk orders the method metadata it embeds by Python's hash seed.
 build-backend:
-	CANISTER_CANDID_PATH=./ic_file_registry.did python3 -m basilisk ic_file_registry src/main.py
+	@template="$$(python3 scripts/basilisk_template.py)" && [ -f "$$template" ] || { \
+	  echo "no pinned CPython template: run python3 scripts/basilisk_template.py and see what it says" >&2; exit 1; }; \
+	echo "BASILISK_TEMPLATE_WASM=$$template"; \
+	BASILISK_TEMPLATE_WASM="$$template" PYTHONHASHSEED=0 CANISTER_CANDID_PATH=./ic_file_registry.did \
+	  python3 -m basilisk ic_file_registry src/main.py
 
 # Build the SvelteKit UI into frontend/dist. `icp deploy` runs the same two
 # commands itself (icp.yaml); this target is for the orchestrator scripts

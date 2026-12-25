@@ -1,2 +1,3 @@
-ic-basilisk
-pytest
+-r requirements.txt
+pytest==8.4.0
+pyyaml==6.0.3

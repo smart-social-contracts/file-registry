@@ -28,7 +28,9 @@ import subprocess
 import sys
 import tempfile
 
-CHUNK_SIZE = 500_000  # 500 KB per chunk (safe below 2 MB message limit)
+# What the registry hashes in one message (HASH_BYTES_PER_MESSAGE in src/main.py): the most store_file takes, and the
+# most one chunk holds.
+CHUNK_SIZE = 256 * 1024
 
 
 def icp_call(canister: str, method: str, arg: str, network: str = "local") -> str:
@@ -70,6 +72,7 @@ def _reply_text(output: str) -> str:
 def upload_single(canister_id: str, namespace: str, path: str,
                   file_bytes: bytes, content_type: str, network: str):
     total_size = len(file_bytes)
+    local_sha256 = hashlib.sha256(file_bytes).hexdigest()
     print(f"  {namespace}/{path}  ({total_size:,} bytes, {content_type})", end=" ")
 
     if total_size <= CHUNK_SIZE:
@@ -83,6 +86,9 @@ def upload_single(canister_id: str, namespace: str, path: str,
         result = json.loads(raw)
         if "error" in result:
             print(f"FAILED: {result['error']}")
+            return False
+        if result.get("sha256") != local_sha256:
+            print(f"FAILED: the registry holds sha256 {result.get('sha256')}, not this file's {local_sha256}")
             return False
         print(f"OK  sha256={result['sha256'][:12]}...")
         return True
@@ -107,12 +113,20 @@ def upload_single(canister_id: str, namespace: str, path: str,
                 return False
             print(f"  chunk {i + 1}/{num_chunks} OK")
 
-        # Finalize
-        payload = json.dumps({"namespace": namespace, "path": path})
-        raw = icp_call(canister_id, "finalize_chunked_file", payload, network)
-        result = json.loads(raw)
+        # Finalize; one that still has staged chunks to append says "again": it appends a few a message.
+        # The registry refuses the file, storing nothing, when what it received is not this file
+        payload = json.dumps({"namespace": namespace, "path": path, "sha256": local_sha256})
+        result = {"again": True}
+        for _round in range(num_chunks + 1):  # it appends one chunk at least per call
+            raw = icp_call(canister_id, "finalize_chunked_file", payload, network)
+            result = json.loads(raw)
+            if not result.get("again"):
+                break
         if "error" in result:
             print(f"  finalize FAILED: {result['error']}")
+            return False
+        if result.get("sha256") != local_sha256:
+            print(f"  finalize FAILED: the registry holds sha256 {result.get('sha256')}, not this file's {local_sha256}")
             return False
         print(f"  finalize OK  sha256={result['sha256'][:12]}...  size={result['size']:,}")
         return True

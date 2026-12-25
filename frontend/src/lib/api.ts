@@ -1,4 +1,5 @@
 import { Actor, HttpAgent } from '@dfinity/agent';
+import { Principal } from '@dfinity/principal';
 import { idlFactory } from './declarations';
 import { get } from 'svelte/store';
 import { identity } from './auth';
@@ -51,10 +52,6 @@ export interface Stats {
 
 export type AclMap = Record<string, string[]>;
 
-export interface RegistryConfig {
-  auto_grant_publishers: boolean;
-}
-
 // ---------------------------------------------------------------------------
 // Actor setup
 // ---------------------------------------------------------------------------
@@ -71,21 +68,35 @@ function _canisterEnv(): Record<string, string> {
   return env;
 }
 
+/** ``value`` when it is a principal in its text form, else ''. */
+function _principalOrEmpty(value: unknown): string {
+  if (typeof value !== 'string' || !value) return '';
+  try {
+    return Principal.fromText(value).toText() === value ? value : '';
+  } catch {
+    return '';
+  }
+}
+
 function _registryCanisterId(): string {
   // Three sources, in order; the same dist is served locally and on mainnet,
   // so the id must come from the environment, never be baked in:
-  //  1. icp-cli's asset canister sets an `ic_env` cookie with the live id of
-  //     every canister in the project (this repo's own `icp deploy` path).
-  //  2. A Casals sheet publishes this dist into a plain certified-assets
+  //  1. A Casals sheet publishes this dist into a plain certified-assets
   //     canister and writes `/canister_ids.js` next to it, which app.html
-  //     loads synchronously: `globalThis.__CANISTER_IDS.file_registry`.
+  //     loads synchronously: `globalThis.__CANISTER_IDS.file_registry`. It is
+  //     served, certified, from this page's own origin, so it comes first.
+  //  2. icp-cli's asset canister sets an `ic_env` cookie with the live id of
+  //     every canister in the project (this repo's own `icp deploy` path). A
+  //     cookie says nothing of where it was set, so it only stands in for a
+  //     missing /canister_ids.js.
   //  3. VITE_CANISTER_ID at build time, for a standalone `vite dev` server
   //     that is served outside any asset canister and gets neither.
-  const fromCookie = _canisterEnv()['PUBLIC_CANISTER_ID:ic_file_registry'];
+  // Each must be a principal; anything else is no id.
+  const fromRuntime = _principalOrEmpty((globalThis as any).__CANISTER_IDS?.file_registry);
+  if (fromRuntime) return fromRuntime;
+  const fromCookie = _principalOrEmpty(_canisterEnv()['PUBLIC_CANISTER_ID:ic_file_registry']);
   if (fromCookie) return fromCookie;
-  const fromRuntime = (globalThis as any).__CANISTER_IDS?.file_registry;
-  if (typeof fromRuntime === 'string' && fromRuntime) return fromRuntime;
-  return (import.meta.env.VITE_CANISTER_ID as string | undefined) ?? '';
+  return _principalOrEmpty(import.meta.env.VITE_CANISTER_ID);
 }
 
 const CANISTER_ID = _registryCanisterId();
@@ -162,11 +173,6 @@ export async function getAcl(): Promise<AclMap> {
   return JSON.parse(raw);
 }
 
-export async function getConfig(): Promise<RegistryConfig> {
-  const raw = await _actor().get_config();
-  return JSON.parse(raw);
-}
-
 // ---------------------------------------------------------------------------
 // Authenticated updates
 // ---------------------------------------------------------------------------
@@ -184,6 +190,10 @@ export async function storeFile(
   return _parse(raw);
 }
 
+// What the registry hashes in one message (HASH_BYTES_PER_MESSAGE in src/main.py): the most store_file takes, and the
+// most one chunk holds.
+const HASH_BYTES_PER_MESSAGE = 256 * 1024;
+
 export async function storeFileChunked(
   namespace: string,
   path: string,
@@ -191,7 +201,7 @@ export async function storeFileChunked(
   contentType: string,
   onProgress?: (current: number, total: number) => void,
 ) {
-  const CHUNK = 500_000;
+  const CHUNK = HASH_BYTES_PER_MESSAGE;
   const total = Math.ceil(fileBytes.byteLength / CHUNK);
   for (let i = 0; i < total; i++) {
     const slice = fileBytes.slice(i * CHUNK, (i + 1) * CHUNK);
@@ -209,8 +219,13 @@ export async function storeFileChunked(
     _parse(raw);
     onProgress?.(i + 1, total);
   }
-  const raw = await _actor(true).finalize_chunked_file(JSON.stringify({ namespace, path }));
-  return _parse(raw);
+  // A finalize that still has staged chunks to append says "again": it appends one at least per call, so it says it
+  // at most once per chunk.
+  for (let round = 0; ; round++) {
+    const raw = await _actor(true).finalize_chunked_file(JSON.stringify({ namespace, path }));
+    if (!JSON.parse(raw)?.again) return _parse(raw);
+    if (round >= total) throw new Error(`finalize of ${namespace}/${path} did not finish after ${total} calls`);
+  }
 }
 
 export async function uploadFile(
@@ -220,7 +235,7 @@ export async function uploadFile(
   contentType: string,
   onProgress?: (current: number, total: number) => void,
 ) {
-  if (fileBytes.byteLength > 500_000) {
+  if (fileBytes.byteLength > HASH_BYTES_PER_MESSAGE) {
     return storeFileChunked(namespace, path, fileBytes, contentType, onProgress);
   }
   return storeFile(namespace, path, fileBytes, contentType);
