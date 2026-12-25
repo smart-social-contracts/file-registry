@@ -850,7 +850,10 @@ def _catalog_migrate(batch: int = CATALOG_BATCH) -> int:
     if not pending:
         return 0
     for namespace in pending[:batch]:
-        _catalog_update(namespace)
+        try:
+            _catalog_update(namespace)
+        except Exception as e:  # one namespace that cannot be catalogued costs only itself
+            ic.print(f"catalogue: {namespace} is left out of the listings until it is published again: {e}")
     rest = pending[batch:]
     if rest:
         _save_json(_catalog_pending_file(), rest)
@@ -970,18 +973,47 @@ def _index_namespace(namespace: str) -> None:
     _record_namespace(namespace, meta, manifest_changed=True)
 
 
+# Namespaces whose indexing failed in this canister version: not tried again until the next upgrade.
+_index_failed = set()
+
+
 def _index_pending(batch: int = INDEX_BATCH) -> int:
-    """Index up to ``batch`` namespaces not indexed yet; returns how many are left."""
-    pending = [ns for ns, info in _namespaces_read().items() if not _indexed(info)]
+    """Index up to ``batch`` namespaces not indexed yet; returns how many are left. One that fails is logged and left
+    unindexed (read as before the quotas) until the next upgrade, and costs only itself."""
+    pending = [ns for ns, info in _namespaces_read().items() if not _indexed(info) and ns not in _index_failed]
     for namespace in pending[:batch]:
-        _index_namespace(namespace)
+        try:
+            _index_namespace(namespace)
+        except Exception as e:
+            _index_failed.add(namespace)
+            ic.print(f"index: {namespace} is not indexed until the next upgrade: {e}")
     return max(0, len(pending) - batch)
+
+
+# Timer steps that may fail in a row before the background work stops until the next upgrade.
+INDEX_STEP_TRIES = 5
+_index_step_failures = [0]
+
+
+def _index_step() -> int:
+    """One step of the work after an upgrade: start the catalogue carry-over when the old _catalog.json is there, then
+    index and catalogue a few namespaces; how many are left."""
+    _start_catalog_migration()
+    return _index_pending() + _catalog_migrate()
 
 
 def _schedule_index(delay_s: int = 0) -> None:
     def tick():
-        _start_catalog_migration()
-        if _index_pending() + _catalog_migrate() > 0:
+        # Whatever fails in a step, the step does not trap: a trap would undo the step and the next step's timer.
+        try:
+            left = _index_step()
+            _index_step_failures[0] = 0
+        except Exception as e:
+            _index_step_failures[0] += 1
+            tries = _index_step_failures[0]
+            ic.print(f"index step failed ({tries} of {INDEX_STEP_TRIES} in a row): {e}")
+            left = 1 if tries < INDEX_STEP_TRIES else 0
+        if left > 0:
             _schedule_index(1)
 
     ic.set_timer(Duration(delay_s), tick)

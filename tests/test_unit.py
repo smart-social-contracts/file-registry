@@ -58,6 +58,11 @@ class _MockIc:
     def time(self):
         return 1_700_000_000_000_000_000
 
+    printed = []  # what the canister would log, in order
+
+    def print(self, text):
+        self.printed.append(str(text))
+
     def id(self):
         return _FakePrincipal(self._caller)
 

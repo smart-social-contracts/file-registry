@@ -358,6 +358,77 @@ class TestTheUpgradeCarriesTheCatalogueOver(CatalogueCase):
         self.assertEqual(len(json.loads(_mod.list_extensions())), 60)
         self.assertFalse(os.path.exists(_mod._catalog_pending_file()))
 
+    def run_steps(self, most=100):
+        """post_upgrade, then every timer step it arms (at most ``most``); how many steps ran."""
+        timers, steps = [], 0
+        with mock.patch.object(_mod.ic, "set_timer", lambda delay, fn: timers.append(fn), create=True):
+            _mod.post_upgrade_()
+            while timers and steps < most:
+                timers.pop(0)()
+                steps += 1
+        return steps
+
+    def test_one_package_that_cannot_be_catalogued_costs_only_itself(self):
+        real, bad = _mod._catalog_update, "ext/old07/1.0.0"
+
+        def failing(namespace):
+            if namespace == bad:
+                raise ValueError("cannot be written")
+            return real(namespace)
+
+        del _mock_ic.printed[:]
+        with mock.patch.object(_mod, "_catalog_update", failing):
+            self.run_steps()
+        listed = [e["ext_id"] for e in json.loads(_mod.list_extensions())]
+        self.assertEqual(len(listed), 59)
+        self.assertNotIn("old07", listed)
+        self.assertFalse(os.path.exists(_mod._catalog_pending_file()))
+        self.assertTrue(any(bad in line and "left out" in line for line in _mock_ic.printed), _mock_ic.printed)
+        self.write("ext/old07/1.0.0", "manifest.json", manifest_of("old07"))  # published again: listed again
+        self.assertEqual(len(json.loads(_mod.list_extensions())), 60)
+
+    def test_a_step_that_fails_still_arms_the_next(self):
+        real, calls = _mod._index_step, []
+
+        def failing_once():
+            calls.append(1)
+            if len(calls) == 1:
+                raise OSError("unforeseen")
+            return real()
+
+        with mock.patch.object(_mod, "_index_step", failing_once):
+            self.run_steps()
+        self.assertEqual(len(json.loads(_mod.list_extensions())), 60)
+
+    def test_a_step_that_keeps_failing_stops_after_a_few_tries(self):
+        with mock.patch.object(_mod, "_index_step", mock.Mock(side_effect=OSError("unforeseen"))):
+            steps = self.run_steps()
+        self.assertEqual(steps, _mod.INDEX_STEP_TRIES)
+
+    def test_one_namespace_that_cannot_be_indexed_costs_only_itself(self):
+        namespaces = _load_namespaces()
+        for ns in ("ext/old01/1.0.0", "ext/old02/1.0.0", "ext/old03/1.0.0"):
+            for key in ("file_count", "total_bytes", "kept_bytes"):
+                namespaces[ns].pop(key, None)  # as stored before the quotas
+        _save_namespaces(namespaces)
+        real, bad = _mod._index_namespace, "ext/old02/1.0.0"
+
+        def failing(namespace):
+            if namespace == bad:
+                raise ValueError("cannot be indexed")
+            return real(namespace)
+
+        del _mock_ic.printed[:]
+        with mock.patch.object(_mod, "_index_namespace", failing):
+            self.run_steps()
+            self.assertEqual(_mod._index_pending(), 0)  # not tried again in this canister version
+        indexed = _load_namespaces()
+        self.assertIn("file_count", indexed["ext/old01/1.0.0"])
+        self.assertIn("file_count", indexed["ext/old03/1.0.0"])
+        self.assertNotIn("file_count", indexed[bad])
+        self.assertTrue(any(bad in line for line in _mock_ic.printed), _mock_ic.printed)
+        _mod._index_failed.clear()
+
     def test_post_upgrade_starts_it_and_the_timer_finishes_it(self):
         timers = []
         with mock.patch.object(_mod.ic, "set_timer", lambda delay, fn: timers.append(fn), create=True):
