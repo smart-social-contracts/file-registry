@@ -139,32 +139,50 @@ def _meta_path(namespace: str) -> str:
     return os.path.join(REGISTRY_DIR, namespace, "_meta.json")
 
 
+# _namespaces.json and _acl.json, as this canister version last read or wrote them, by path: every call reads them,
+# several times, and parsing them grows with the number of namespaces, so each is parsed once a canister version (an
+# upgrade empties the heap) and kept as it is written. Only _save_namespaces and _save_acl write them. A caller gets a
+# copy it may change; a change counts once it is saved.
+_shared_records = {}
+
+
+def _shared_record(path: str) -> dict:
+    if path not in _shared_records:
+        try:
+            with open(path, "r") as f:
+                value = json.loads(f.read())
+        except (FileNotFoundError, json.JSONDecodeError):
+            value = {}
+        _shared_records[path] = value if isinstance(value, dict) else {}
+    return _shared_records[path]
+
+
+def _keep_shared_record(path: str, value: dict) -> None:
+    _ensure_dirs()
+    with open(path, "w") as f:
+        f.write(json.dumps(value))
+    _shared_records[path] = _copy_record(value)
+
+
+def _copy_record(value: dict) -> dict:
+    """A copy of a namespaces or ACL record one level deep: entries are dicts or lists of scalars."""
+    return {k: dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v for k, v in value.items()}
+
+
 def _load_namespaces() -> dict:
-    try:
-        with open(NAMESPACES_FILE, "r") as f:
-            return json.loads(f.read())
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
+    return _copy_record(_shared_record(NAMESPACES_FILE))
 
 
 def _save_namespaces(ns: dict):
-    _ensure_dirs()
-    with open(NAMESPACES_FILE, "w") as f:
-        f.write(json.dumps(ns))
+    _keep_shared_record(NAMESPACES_FILE, ns)
 
 
 def _load_acl() -> dict:
-    try:
-        with open(ACL_FILE, "r") as f:
-            return json.loads(f.read())
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
+    return _copy_record(_shared_record(ACL_FILE))
 
 
 def _save_acl(acl: dict):
-    _ensure_dirs()
-    with open(ACL_FILE, "w") as f:
-        f.write(json.dumps(acl))
+    _keep_shared_record(ACL_FILE, acl)
 
 
 def _load_approvals() -> dict:
