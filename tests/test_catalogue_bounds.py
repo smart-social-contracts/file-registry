@@ -11,7 +11,7 @@ import unittest
 from unittest import mock
 
 from tests.test_approval_digest import RegistryCase
-from tests.test_unit import _load_namespaces, _mock_ic, _mod, _save_namespaces
+from tests.test_unit import _load_namespaces, _mock_ic, _mod, _save_namespaces, by_controller, call, send_chunk, store
 
 EMOJI = "\U0001F600"  # 4 bytes in UTF-8; 12 as this Python's JSON ("\ud83d\ude00"), 4 as the canister's
 _DUMPS = json.dumps
@@ -45,8 +45,7 @@ class CatalogueCase(RegistryCase):
         _mock_ic.set_caller("controller-principal" if controller else "publisher-principal")
         _mock_ic.set_controller(controller)
         try:
-            return json.loads(_mod.store_file(json.dumps({
-                "namespace": namespace, "path": path, "content_b64": base64.b64encode(content).decode()})))
+            return store(namespace, path, content)
         finally:
             _mock_ic.set_controller(False)
 
@@ -71,20 +70,15 @@ class TestAManifestIsBoundedWhenWritten(CatalogueCase):
         for body in (b"[" * 32000 + b"]" * 32000, b"[1, 2]", b"{not json", b"\xff\xfe{}", b'"text"'):
             self.assertEqual(self.write("ext/odd/1.0.0", "manifest.json", body), refused, body[:20])
         _mock_ic.set_caller("publisher-principal")
-        json.loads(_mod.store_file_chunk(json.dumps({
-            "namespace": "ext/odd/1.0.0", "path": "manifest.json", "chunk_index": 0, "total_chunks": 1,
-            "data_b64": base64.b64encode(b"[[[]]]").decode()})))
-        self.assertEqual(json.loads(_mod.finalize_chunked_file(json.dumps(
-            {"namespace": "ext/odd/1.0.0", "path": "manifest.json"}))), refused)
-        self.assertEqual(json.loads(_mod.list_files(json.dumps({"namespace": "ext/odd/1.0.0"}))), [])
+        send_chunk("ext/odd/1.0.0", "manifest.json", 0, 1, b"[[[]]]")
+        self.assertEqual(call("finalize_chunked_file", namespace="ext/odd/1.0.0", path="manifest.json"), refused)
+        self.assertEqual(call("list_files", namespace="ext/odd/1.0.0"), [])
 
     def test_a_chunked_manifest_over_the_bound_is_refused_as_it_comes_in(self):
         _mock_ic.set_caller("publisher-principal")
         part = b" " * (40 * 1024)
         for i in range(2):
-            reply = json.loads(_mod.store_file_chunk(json.dumps({
-                "namespace": "ext/c/1.0.0", "path": "manifest.json", "chunk_index": i, "total_chunks": 2,
-                "data_b64": base64.b64encode(part).decode()})))
+            reply = send_chunk("ext/c/1.0.0", "manifest.json", i, 2, part)
         self.assertIn("a package's manifest.json is at most", reply["error"])
 
 
@@ -113,7 +107,7 @@ class TestAListingShowsFieldsBoundedInBytes(CatalogueCase):
                                                    "categories"]))
         self.assertEqual((len(json.dumps(manifest["description"])), len(manifest["categories"])), (480, 8))
         self.assertEqual((manifest["url_path"], manifest["show_in_sidebar"], manifest["price_e8s"]), (None, False, 5))
-        full = json.loads(_mod.get_extension_manifest(json.dumps({"ext_id": "rich", "version": "1.0.0"})))
+        full = call("get_extension_manifest", ext_id="rich", version="1.0.0")
         self.assertEqual(len(full["permissions"]), 1000)  # the whole manifest is still there
 
     def test_one_publishers_heaviest_packages_leave_the_others_on_the_first_page(self):
@@ -190,7 +184,7 @@ class TestOneRecordPerPackage(CatalogueCase):
             return real(package)
 
         with mock.patch.object(_mod, "LISTING_BYTES_MAX", 2000), mock.patch.object(_mod, "_extension_entry", counting):
-            page = json.loads(_mod.list_extensions_page(json.dumps({"after": "pkg010"})))
+            page = call("list_extensions_page", after="pkg010")
         shown = [e["ext_id"] for e in page["items"]]
         self.assertEqual(shown[0], "pkg011")
         self.assertEqual(built, shown + [self.ids[self.ids.index(shown[-1]) + 1]])  # and the one that did not fit
@@ -224,7 +218,7 @@ class TestOneRecordPerPackage(CatalogueCase):
             self.assertEqual(sorted(first[0]), ["ext_id", "latest", "manifest", "versions"])
             seen, after = [], ""
             while True:
-                page = json.loads(_mod.list_extensions_page(json.dumps({"after": after})))
+                page = call("list_extensions_page", after=after)
                 self.assertLessEqual(len(json.dumps(page["items"])), 2000)
                 seen += [e["ext_id"] for e in page["items"]]
                 if page["next"] is None:
@@ -253,35 +247,30 @@ class TestOneRecordPerPackage(CatalogueCase):
         with mock.patch.object(_mod, "LISTING_BYTES_MAX", 300):
             seen, after = [], ""
             while after is not None:
-                page = json.loads(_mod.list_codices_page(json.dumps({"after": after})))
+                page = call("list_codices_page", after=after)
                 seen += [c["codex_id"] for c in page["items"]]
                 after = page["next"]
             self.assertEqual(seen, [f"law{n}" for n in range(10)])
 
     def test_one_package_larger_than_a_page_still_comes_on_a_page_of_its_own(self):
         with mock.patch.object(_mod, "LISTING_BYTES_MAX", 10):
-            page = json.loads(_mod.list_extensions_page(json.dumps({"after": ""})))
+            page = call("list_extensions_page", after="")
             self.assertEqual(([e["ext_id"] for e in page["items"]], page["next"]), (["pkg000"], "pkg000"))
 
     def test_latest_version_and_the_manifest_read_one_package(self):
         self.write("ext/pkg007/1.10.0", "manifest.json", manifest_of("pkg007"))
         self.write("ext/pkg007/1.2.0", "manifest.json", manifest_of("pkg007"))
         with mock.patch.object(_mod, "_catalog_ids", side_effect=AssertionError("listed every package")):
-            self.assertEqual(json.loads(_mod.latest_version(json.dumps({"category": "ext", "item_id": "pkg007"}))),
+            self.assertEqual(call("latest_version", category="ext", item_id="pkg007"),
                              {"latest": "1.10.0", "namespace": "ext/pkg007/1.10.0"})
-            got = json.loads(_mod.get_extension_manifest(json.dumps({"ext_id": "pkg007", "version": "latest"})))
+            got = call("get_extension_manifest", ext_id="pkg007", version="latest")
             self.assertEqual(got["_namespace"], "ext/pkg007/1.10.0")
 
     def test_deleting_a_version_or_its_namespace_takes_it_out(self):
         _mock_ic.set_caller("publisher-principal")
-        self.assertTrue(json.loads(_mod.delete_file(json.dumps({"namespace": "ext/pkg001/1.0.0",
-                                                                 "path": "manifest.json"})))["ok"])
-        _mock_ic.set_caller("controller-principal")
-        _mock_ic.set_controller(True)
-        try:
-            self.assertTrue(json.loads(_mod.delete_namespace(json.dumps({"namespace": "ext/pkg002/1.0.0"})))["ok"])
-        finally:
-            _mock_ic.set_controller(False)
+        self.assertTrue(call("delete_file", namespace="ext/pkg001/1.0.0", path="manifest.json")["ok"])
+        with by_controller():
+            self.assertTrue(call("delete_namespace", namespace="ext/pkg002/1.0.0")["ok"])
         ids = [e["ext_id"] for e in json.loads(_mod.list_extensions())]
         self.assertNotIn("pkg001", ids)
         self.assertNotIn("pkg002", ids)
@@ -328,7 +317,7 @@ class TestTheUpgradeCarriesTheCatalogueOver(CatalogueCase):
 
     def test_latest_version_answers_for_a_package_not_carried_over_yet(self):
         _mod._start_catalog_migration()
-        self.assertEqual(json.loads(_mod.latest_version(json.dumps({"category": "ext", "item_id": "old59"}))),
+        self.assertEqual(call("latest_version", category="ext", item_id="old59"),
                          {"latest": "1.0.0", "namespace": "ext/old59/1.0.0"})
 
     def test_post_upgrade_reads_no_file_and_the_first_step_starts_the_carry_over(self):
@@ -346,9 +335,9 @@ class TestTheUpgradeCarriesTheCatalogueOver(CatalogueCase):
             self.assertEqual(len(timers), 1)
             self.assertTrue(os.path.exists(_mod._registry_file("_catalog.json")))  # nothing started yet
             for package in ("old00", "old37", "old59"):  # answered before the first step
-                self.assertEqual(json.loads(_mod.latest_version(json.dumps({"category": "ext", "item_id": package}))),
+                self.assertEqual(call("latest_version", category="ext", item_id=package),
                                  {"latest": "1.0.0", "namespace": f"ext/{package}/1.0.0"})
-                manifest = json.loads(_mod.get_extension_manifest(json.dumps({"ext_id": package, "version": None})))
+                manifest = call("get_extension_manifest", ext_id=package, version=None)
                 self.assertEqual(manifest["id"], package)
             timers.pop(0)()
             self.assertFalse(os.path.exists(_mod._registry_file("_catalog.json")))
@@ -477,13 +466,17 @@ class TestAManifestWrittenWithEscapes(CatalogueCase):
         self.assertTrue(seen)
         self.assertFalse([text for text in seen if "\\ud83c" in text.lower()])
 
+    def test_other_escapes_are_read_as_json_reads_them_and_a_bare_half_as_the_replacement_character(self):
+        self.assertEqual(_mod._loads(r'["\u00e9\n", "\\ud83c", "\ud83c\udf89"]'), ["\u00e9\n", r"\ud83c", "\U0001F389"])
+        self.assertEqual(_mod._loads('["half \ud83c", "\u00e9"]'), ["half \ufffd", "\u00e9"])
+
     def test_it_is_listed_and_served_with_its_character_and_kept_as_uploaded(self):
         self.assertTrue(self.write("ext/esc/1.0.0", "manifest.json", self.ESCAPED).get("ok"))
         (entry,) = json.loads(_mod.list_extensions())
         self.assertEqual(entry["manifest"]["name"], "Party \U0001F389")
-        served = json.loads(_mod.get_extension_manifest(json.dumps({"ext_id": "esc", "version": None})))
+        served = call("get_extension_manifest", ext_id="esc", version=None)
         self.assertEqual(served["name"], "Party \U0001F389")
-        kept = json.loads(_mod.get_file(json.dumps({"namespace": "ext/esc/1.0.0", "path": "manifest.json"})))
+        kept = call("get_file", namespace="ext/esc/1.0.0", path="manifest.json")
         self.assertEqual(base64.b64decode(kept["content_b64"]), self.ESCAPED)
 
     def test_a_lone_half_is_read_as_the_replacement_character_and_given_no_digest(self):
@@ -514,10 +507,10 @@ class TestAManifestFromBefore(CatalogueCase):
             _mod._index_pending()
             (entry,) = json.loads(_mod.list_extensions())
             self.assertEqual((entry["ext_id"], entry["manifest"]), ("huge", {}))
-            self.assertIn(f"manifest.json in {ns} is", json.loads(_mod.get_extension_manifest(json.dumps(
-                {"ext_id": "huge", "version": "1.0.0"})))["error"])
+            self.assertIn(f"manifest.json in {ns} is",
+                          call("get_extension_manifest", ext_id="huge", version="1.0.0")["error"])
             self.assertIn("more than the 40 a manifest may have", _mod._package_digest(ns)[1])
-        chunk = json.loads(_mod.get_file_chunk(json.dumps({"namespace": ns, "path": "manifest.json"})))
+        chunk = call("get_file_chunk", namespace=ns, path="manifest.json")
         self.assertEqual(base64.b64decode(chunk["content_b64"]), manifest_of("huge"))
 
 

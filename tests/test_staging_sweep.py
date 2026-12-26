@@ -63,6 +63,17 @@ class TestTheSweepIsBounded(RegistryCase):
         self.assertTrue(all(c <= _mod.SWEEP_FILES_MAX for c in counts), counts)
         self.assertEqual(sum(counts), 12 * 9)
 
+    def test_a_sweep_stops_at_its_number_of_files_and_leaves_a_folder(self):
+        os.makedirs(os.path.join(_mod.CHUNKS_DIR, "folder"))
+        for n in range(5):
+            with open(os.path.join(_mod.CHUNKS_DIR, f"left{n}_0000"), "wb"):
+                pass
+        with mock.patch.object(_mod, "SWEEP_FILES_MAX", 2):
+            for left in (4, 2, 1, 1):
+                _mod._sweep_staging()
+                self.assertEqual(len(self.staging_files()), left)
+        self.assertEqual(self.staging_files(), ["folder"])
+
     def test_an_upload_in_progress_is_never_swept(self):
         self.start(3)
         for _ in range(3):

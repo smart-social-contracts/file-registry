@@ -3,23 +3,18 @@ publisher to another, all at once or not at all. The new owner publishes and own
 do nothing there any more; files stay credited to whoever wrote them, and approvals stay."""
 
 import base64
-import hashlib
 import json
 import unittest
 
-from tests.test_approval_digest import RegistryCase
-from tests.test_unit import _load_meta, _load_namespaces, _mock_ic, _mod, _save_acl
+from tests.test_approval_digest import RegistryCase, digest_of
+from tests.test_unit import (_load_meta, _load_namespaces, _mock_ic, _mod, _save_acl, by_controller, call, send_chunk,
+                             store)
 
 ALICE = "alice-principal"  # the publisher a package is handed over from (as a test names it)
 NEW_OWNER = "2eqns-rmzes-7npxw-dxpw2-qdy2s-mw6ix-svdo2-oya7o-a6ldc-sqgwh-bqe"  # another, longer canonical text
 BOB = "vqmfn-utxao-c3vg7-otgyx-e4n2l-qh7j2-qreph-tpaly-xfgfn-vxqnr-wae"  # the new owner, in canonical text
 GRANTER = "marketplace-canister"
 MANIFEST = b'{"id": "pkg", "version": "1.0.0"}'
-
-
-def digest_of(files):
-    lines = "".join(f"{p}\t{hashlib.sha256(files[p]).hexdigest()}\n" for p in sorted(files, key=lambda p: p.encode()))
-    return "sha256:" + hashlib.sha256(("realms-gos/package-digest 1\n" + lines).encode()).hexdigest()
 
 
 class HandOverCase(RegistryCase):
@@ -36,8 +31,7 @@ class HandOverCase(RegistryCase):
 
     def write(self, who, namespace, path, data):
         _mock_ic.set_caller(who)
-        return json.loads(_mod.store_file(json.dumps({"namespace": namespace, "path": path,
-                                                       "content_b64": base64.b64encode(data).decode()})))
+        return store(namespace, path, data)
 
     def hand_over(self, root="ext/pkg", giver=ALICE, taker=BOB, caller=GRANTER):
         _mock_ic.set_caller(caller)
@@ -58,15 +52,12 @@ class TestAPackageChangesHands(HandOverCase):
             self.assertEqual((acl[ns], namespaces[ns]["owner"]), ([BOB], BOB))
         self.assertTrue(self.write(BOB, "ext/pkg/1.1.0", "frontend/app.js", b"bob's").get("ok"))
         _mock_ic.set_caller(GRANTER)  # and the granter can give the new owner the next version
-        self.assertTrue(json.loads(_mod.grant_publish(json.dumps({"namespace": "ext/pkg/2.0.0",
-                                                                    "principal": BOB}))).get("ok"))
+        self.assertTrue(call("grant_publish", namespace="ext/pkg/2.0.0", principal=BOB).get("ok"))
         self.assertEqual(_load_meta("ext/pkg/1.0.0")["files"]["manifest.json"]["by"], ALICE)  # files stay credited
 
     def begin_an_upload_then_hand_over(self):
         _mock_ic.set_caller(ALICE)
-        json.loads(_mod.store_file_chunk(json.dumps({  # an upload begun before the hand-over
-            "namespace": "ext/pkg/1.1.0", "path": "frontend/big.js", "chunk_index": 0, "total_chunks": 2,
-            "data_b64": base64.b64encode(b"half").decode()})))
+        send_chunk("ext/pkg/1.1.0", "frontend/big.js", 0, 2, b"half")  # an upload begun before the hand-over
         self.assertTrue(self.hand_over().get("ok"))
         _mock_ic.set_caller(ALICE)
 
@@ -76,23 +67,19 @@ class TestAPackageChangesHands(HandOverCase):
 
     def test_the_former_owner_can_no_longer_delete_under_the_root(self):
         self.begin_an_upload_then_hand_over()
-        self.assertIn("Unauthorized", json.loads(_mod.delete_file(json.dumps(
-            {"namespace": "ext/pkg/1.0.0", "path": "manifest.json"})))["error"])
+        self.assertIn("Unauthorized", call("delete_file", namespace="ext/pkg/1.0.0", path="manifest.json")["error"])
 
     def test_the_former_owner_can_no_longer_finish_an_earlier_upload(self):
         self.begin_an_upload_then_hand_over()
         self.assertEqual(_mod._load_json(_mod._uploads_file(), {}), {})  # its staging is gone
-        self.assertIn("Unauthorized", json.loads(_mod.store_file_chunk(json.dumps({
-            "namespace": "ext/pkg/1.1.0", "path": "frontend/big.js", "chunk_index": 1, "total_chunks": 2,
-            "data_b64": base64.b64encode(b"half").decode()})))["error"])
-        self.assertIn("Unauthorized", json.loads(_mod.finalize_chunked_file(json.dumps(
-            {"namespace": "ext/pkg/1.1.0", "path": "frontend/big.js"})))["error"])
+        self.assertIn("Unauthorized", send_chunk("ext/pkg/1.1.0", "frontend/big.js", 1, 2, b"half")["error"])
+        self.assertIn("Unauthorized",
+                      call("finalize_chunked_file", namespace="ext/pkg/1.1.0", path="frontend/big.js")["error"])
 
     def test_an_approved_version_stays_approved_and_installable(self):
         _mock_ic.set_caller("approver-principal")
-        self.assertTrue(json.loads(_mod.set_namespace_approval(json.dumps({
-            "namespace": "ext/pkg/1.0.0", "status": "approved",
-            "digest": digest_of({"manifest.json": MANIFEST})}))).get("ok"))
+        self.assertTrue(call("set_namespace_approval", namespace="ext/pkg/1.0.0", status="approved",
+                             digest=digest_of({"manifest.json": MANIFEST})).get("ok"))
         before = self.approval("ext/pkg/1.0.0")
         self.assertTrue(self.hand_over().get("ok"))
         after = self.approval("ext/pkg/1.0.0")
@@ -107,11 +94,8 @@ class TestAPackageChangesHands(HandOverCase):
         self.assertEqual(self.state(), before)
 
     def test_a_controller_may_hand_over_too(self):
-        _mock_ic.set_controller(True)
-        try:
+        with by_controller():
             self.assertTrue(self.hand_over(caller="controller-principal").get("ok"))
-        finally:
-            _mock_ic.set_controller(False)
 
 
 class TestAHandOverIsAllOrNothing(HandOverCase):
@@ -139,13 +123,13 @@ class TestAHandOverIsAllOrNothing(HandOverCase):
         self.refused("'codex/pkg/0.2.0' under ext/pkg is not published by alice-principal")
 
     def test_the_new_owner_past_its_namespace_limit_refuses_the_whole(self):
-        _mock_ic.set_caller("controller-principal")
-        _mock_ic.set_controller(True)
-        try:
-            json.loads(_mod.set_publisher_limit(json.dumps({"principal": BOB, "namespaces": 2, "bytes": 10 ** 9})))
-        finally:
-            _mock_ic.set_controller(False)
+        with by_controller():
+            call("set_publisher_limit", principal=BOB, namespaces=2, bytes=10 ** 9)
         self.refused("the namespaces " + BOB + " owns, with this package's, would be 3 namespaces; the limit is 2")
+        acl = _mod._load_acl()
+        acl["*"].append(BOB)  # who publishes everywhere has no limit
+        _save_acl(acl)
+        self.assertTrue(self.hand_over().get("ok"))
 
     def test_a_fleet_grant_is_not_a_namespaces_own_and_moves_nothing(self):
         acl = _mod._load_acl()

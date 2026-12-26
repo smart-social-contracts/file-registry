@@ -1,12 +1,10 @@
 """A publisher's limit holds what it has published and what it is uploading together, whichever way the bytes come:
 store_file, a chunk, or the finalize of a chunked upload."""
 
-import base64
-import json
 import unittest
 
 from tests.test_approval_digest import RegistryCase
-from tests.test_unit import _mock_ic, _mod, _save_acl
+from tests.test_unit import _mock_ic, _mod, _save_acl, by_controller, call, send_chunk, store
 
 ME = "limited-publisher"
 
@@ -18,24 +16,18 @@ class TestUploadsInProgressCount(RegistryCase):
         acl = _mod._load_acl()
         acl.update({ns: [ME] for ns in ("ext/a/1.0.0", "ext/b/1.0.0", "ext/c/1.0.0")})
         _save_acl(acl)
-        _mock_ic.set_caller("controller-principal")
-        _mock_ic.set_controller(True)
-        self.assertTrue(json.loads(_mod.set_publisher_limit(json.dumps(
-            {"principal": ME, "namespaces": 10, "bytes": 3000})))["ok"])
-        _mock_ic.set_controller(False)
+        with by_controller():
+            self.assertTrue(call("set_publisher_limit", principal=ME, namespaces=10, bytes=3000)["ok"])
         _mock_ic.set_caller(ME)
 
     def store(self, namespace, path, size):
-        return json.loads(_mod.store_file(json.dumps({"namespace": namespace, "path": path,
-                                                       "content_b64": base64.b64encode(b"s" * size).decode()})))
+        return store(namespace, path, b"s" * size)
 
     def chunk(self, namespace, path, index, total, size):
-        return json.loads(_mod.store_file_chunk(json.dumps({
-            "namespace": namespace, "path": path, "chunk_index": index, "total_chunks": total,
-            "data_b64": base64.b64encode(b"c" * size).decode()})))
+        return send_chunk(namespace, path, index, total, b"c" * size)
 
     def finalize(self, namespace, path):
-        return json.loads(_mod.finalize_chunked_file(json.dumps({"namespace": namespace, "path": path})))
+        return call("finalize_chunked_file", namespace=namespace, path=path)
 
     def test_store_file_counts_the_uploads_in_progress(self):
         self.assertTrue(self.chunk("ext/a/1.0.0", "big.wasm", 0, 2, 2000)["ok"])
