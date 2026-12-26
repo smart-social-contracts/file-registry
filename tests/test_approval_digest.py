@@ -3,11 +3,12 @@ names"). The digests of tests/fixtures/package-digest-vectors.json, the same fil
 realm's install computes; the registry computes them too, over the bytes it holds."""
 
 import base64
+import hashlib
 import json
 import os
 import unittest
 
-from tests.test_unit import TestPublisherAcl, _mock_ic, _mod
+from tests.test_unit import TempRegistry, _mock_ic, _mod
 
 VECTORS = os.path.join(os.path.dirname(__file__), "fixtures", "package-digest-vectors.json")
 with open(VECTORS, encoding="utf-8") as _f:
@@ -22,19 +23,17 @@ def body(spec):
     return (pattern * (spec["length"] // len(pattern) + 1))[: spec["length"]]
 
 
-class RegistryCase(unittest.TestCase):
+def digest_of(files):
+    """The package digest a realm computes of ``files``, every one of which it takes."""
+    lines = "".join(f"{p}\t{hashlib.sha256(files[p]).hexdigest()}\n" for p in sorted(files, key=lambda p: p.encode()))
+    return "sha256:" + hashlib.sha256(("realms-gos/package-digest 1\n" + lines).encode()).hexdigest()
+
+
+class RegistryCase(TempRegistry):
 
     def setUp(self):
-        TestPublisherAcl.setUp(self)
-        self._approvals_file = _mod.APPROVALS_FILE
-        _mod.APPROVALS_FILE = os.path.join(self.tmpdir, "_approvals.json")
-        _mod._active_uploads.clear()
+        super().setUp()
         _mod._save_acl({_mod.APPROVERS_NAMESPACE: ["approver-principal"], "*": ["publisher-principal"]})
-
-    def tearDown(self):
-        _mod.APPROVALS_FILE = self._approvals_file
-        _mod._active_uploads.clear()
-        TestPublisherAcl.tearDown(self)
 
     def store(self, namespace, path, data, controller=False):
         """As the uploaders do: one call for a small file, chunks and a finalize for one larger than a chunk. Only a

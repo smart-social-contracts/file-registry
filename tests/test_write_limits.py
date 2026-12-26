@@ -1,32 +1,30 @@
 """What a write may keep with a file is bounded: its path, its namespace, its content type, an approval's notes, and the
 namespace's index as a whole. Files stored before stay readable and deletable."""
 
-import base64
-import json
 import os
 import unittest
 from unittest import mock
 
 from tests.test_approval_digest import RegistryCase
-from tests.test_unit import _load_meta, _load_namespaces, _mock_ic, _mod, _save_meta
+from tests.test_unit import _load_meta, _load_namespaces, _mock_ic, _mod, _save_meta, b64, by_controller, call, store
 
 
 class LimitCase(RegistryCase):
 
     def write(self, namespace, path, content=b"x", content_type=None):
         _mock_ic.set_caller("publisher-principal")
-        args = {"namespace": namespace, "path": path, "content_b64": base64.b64encode(content).decode()}
+        args = {"namespace": namespace, "path": path, "content_b64": b64(content)}
         if content_type is not None:
             args["content_type"] = content_type
-        return json.loads(_mod.store_file(json.dumps(args)))
+        return call("store_file", **args)
 
     def chunk(self, namespace, path, content_type=None):
         _mock_ic.set_caller("publisher-principal")
         args = {"namespace": namespace, "path": path, "chunk_index": 0, "total_chunks": 1,
-                "data_b64": base64.b64encode(b"x").decode()}
+                "data_b64": b64(b"x")}
         if content_type is not None:
             args["content_type"] = content_type
-        return json.loads(_mod.store_file_chunk(json.dumps(args)))
+        return call("store_file_chunk", **args)
 
 
 class TestNames(LimitCase):
@@ -78,12 +76,11 @@ class TestNotes(LimitCase):
         refused = {"error": "notes must be text of at most 4096 characters"}
         for notes in ("n" * 4097, ["a"], {"a": 1}, 5):
             _mock_ic.set_caller("approver-principal")
-            reply = json.loads(_mod.set_namespace_approval(json.dumps(
-                {"namespace": "ext/n/1.0.0", "status": "rejected", "notes": notes})))
+            reply = call("set_namespace_approval", namespace="ext/n/1.0.0", status="rejected", notes=notes)
             self.assertEqual(reply, refused, repr(notes)[:40])
         _mock_ic.set_caller("approver-principal")
-        self.assertTrue(json.loads(_mod.set_namespace_approval(json.dumps(
-            {"namespace": "ext/n/1.0.0", "status": "rejected", "notes": "n" * 4096}))).get("ok"))
+        self.assertTrue(call("set_namespace_approval", namespace="ext/n/1.0.0", status="rejected",
+                             notes="n" * 4096).get("ok"))
 
 
 class TestTheIndexOfANamespace(LimitCase):
@@ -101,8 +98,7 @@ class TestTheIndexOfANamespace(LimitCase):
             self.assertIn("the limit is 4,000: delete files it no longer needs", reply["error"])
             self.assertLessEqual(os.path.getsize(_mod._meta_path(ns)), 4000)
             # a delete is never refused, and makes room again
-            self.assertTrue(json.loads(_mod.delete_file(json.dumps(
-                {"namespace": ns, "path": f"frontend/{'f' * 100}0.js"}))).get("ok"))
+            self.assertTrue(call("delete_file", namespace=ns, path=f"frontend/{'f' * 100}0.js").get("ok"))
             self.assertTrue(self.write(ns, "frontend/again.js", b"").get("ok"))
 
     def test_the_index_cap_is_in_utf8_bytes_as_the_canister_writes_json(self):
@@ -140,22 +136,16 @@ class TestTheIndexOfANamespace(LimitCase):
                                                       "updated": v} for v in range(300)]
         _save_meta(ns, meta)
         self.assertGreater(os.path.getsize(_mod._meta_path(ns)), _mod.PACKAGE_INDEX_BYTES_MAX)
-        self.assertEqual([f["path"] for f in json.loads(_mod.list_files(json.dumps({"namespace": ns})))],
+        self.assertEqual([f["path"] for f in call("list_files", namespace=ns)],
                          ["manifest.json"])
         self.assertTrue(self.write(ns, "frontend/new.js").get("ok"))
         self.assertLessEqual(os.path.getsize(_mod._meta_path(ns)), _mod.PACKAGE_INDEX_BYTES_MAX)
-        self.assertTrue(json.loads(_mod.delete_file(json.dumps({"namespace": ns, "path": "manifest.json"}))).get("ok"))
+        self.assertTrue(call("delete_file", namespace=ns, path="manifest.json").get("ok"))
 
     def test_a_controller_is_not_limited(self):
         with mock.patch.object(_mod, "PACKAGE_INDEX_BYTES_MAX", 100):
-            _mock_ic.set_caller("controller-principal")
-            _mock_ic.set_controller(True)
-            try:
-                reply = json.loads(_mod.store_file(json.dumps({
-                    "namespace": "ext/c/1.0.0", "path": "manifest.json",
-                    "content_b64": base64.b64encode(b"{}").decode()})))
-            finally:
-                _mock_ic.set_controller(False)
+            with by_controller():
+                reply = store("ext/c/1.0.0", "manifest.json", b"{}")
             self.assertTrue(reply.get("ok"), reply)
 
 

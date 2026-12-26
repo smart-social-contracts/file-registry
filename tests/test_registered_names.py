@@ -6,18 +6,13 @@ import hashlib
 import json
 import unittest
 
-from tests.test_approval_digest import RegistryCase
+from tests.test_approval_digest import RegistryCase, digest_of
 from tests.test_unit import _load_approvals, _load_meta, _mock_ic, _mod, stored_before
 
 OUTER = "ext/pkg/1.0.0"
 INNER = "ext/pkg/1.0.0/1.0.1"  # a folder of OUTER, shaped like a namespace
 FILES = {"manifest.json": b'{"id": "pkg", "version": "1.0.1"}', "backend/entry.py": b"print('reviewed')\n",
          "frontend/app.js": b"console.log('reviewed')\n"}
-
-
-def digest_of(files):
-    lines = "".join(f"{p}\t{hashlib.sha256(files[p]).hexdigest()}\n" for p in sorted(files, key=lambda p: p.encode()))
-    return "sha256:" + hashlib.sha256(("realms-gos/package-digest 1\n" + lines).encode()).hexdigest()
 
 
 class TestAFolderIsNoNamespace(RegistryCase):

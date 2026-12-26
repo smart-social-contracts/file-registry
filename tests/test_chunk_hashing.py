@@ -3,43 +3,34 @@ approval's digest takes only hashes the registry computed."""
 
 import base64
 import hashlib
-import json
 import os
 import unittest
 from unittest import mock
 
-from tests.test_approval_digest import RegistryCase
-from tests.test_unit import _load_meta, _mock_ic, _mod, _save_meta
+from tests.test_approval_digest import RegistryCase, digest_of
+from tests.test_unit import _load_meta, _mock_ic, _mod, _save_meta, b64, call, send_chunk, store
 
 NS = "ext/big/1.0.0"
-
-
-def digest_of(files):
-    """The package digest a realm computes of ``files``, every one of which it takes."""
-    lines = "".join(f"{p}\t{hashlib.sha256(files[p]).hexdigest()}\n" for p in sorted(files, key=lambda p: p.encode()))
-    return "sha256:" + hashlib.sha256(("realms-gos/package-digest 1\n" + lines).encode()).hexdigest()
 
 
 class ChunkCase(RegistryCase):
 
     def chunk(self, index, total, data, namespace=NS, path="frontend/big.js"):
         _mock_ic.set_caller("publisher-principal")
-        return json.loads(_mod.store_file_chunk(json.dumps({
-            "namespace": namespace, "path": path, "chunk_index": index, "total_chunks": total,
-            "data_b64": base64.b64encode(data).decode()})))
+        return send_chunk(namespace, path, index, total, data)
 
     def finalize(self, sha256=None, namespace=NS, path="frontend/big.js"):
         _mock_ic.set_caller("publisher-principal")
         args = {"namespace": namespace, "path": path}
         if sha256 is not None:
             args["sha256"] = sha256
-        return json.loads(_mod.finalize_chunked_file(json.dumps(args)))
+        return call("finalize_chunked_file", **args)
 
     def staging(self):
         return sorted(n for n in os.listdir(_mod.CHUNKS_DIR) if n != "_uploads.json")
 
     def held(self, namespace=NS, path="frontend/big.js"):
-        reply = json.loads(_mod.get_file(json.dumps({"namespace": namespace, "path": path})))
+        reply = call("get_file", namespace=namespace, path=path)
         return base64.b64decode(reply["content_b64"]) if "content_b64" in reply else None
 
 
@@ -54,7 +45,7 @@ class TestTheHashOfAChunkedFile(ChunkCase):
             self.assertTrue(self.chunk(i, len(PARTS), part)["ok"])
         reply = self.finalize()
         self.assertEqual((reply["sha256"], reply["sha256_source"]), (hashlib.sha256(WHOLE).hexdigest(), "registry"))
-        listed = json.loads(_mod.list_files(json.dumps({"namespace": NS})))
+        listed = call("list_files", namespace=NS)
         self.assertEqual([(f["sha256"], f["sha256_source"]) for f in listed],
                          [(hashlib.sha256(WHOLE).hexdigest(), "registry")])
 
@@ -159,9 +150,11 @@ class TestWhatOneMessageHashes(ChunkCase):
         self.assertEqual(refused, "chunk 0 of 101 bytes is more than the 100 bytes the registry hashes in one "
                                   "message: send the file in chunks of at most that many bytes")
         self.assertTrue(self.chunk(0, 1, b"x" * 100)["ok"])
+        padded = call("store_file_chunk", namespace=NS, path="frontend/big.js", chunk_index=0, total_chunks=1,
+                      data_b64=b64(b"x" * 102) + "==")  # by its length alone 100 bytes
+        self.assertIn("chunk 0 of 102 bytes is more than the 100 bytes", padded["error"])
         _mock_ic.set_caller("publisher-principal")
-        refused = json.loads(_mod.store_file(json.dumps({"namespace": NS, "path": "frontend/one.js",
-                                                         "content_b64": base64.b64encode(b"y" * 101).decode()})))
+        refused = store(NS, "frontend/one.js", b"y" * 101)
         self.assertIn("a file of 101 bytes is more than the 100 bytes the registry hashes in one message: send it in "
                       "chunks", refused["error"])
 
@@ -235,8 +228,7 @@ class TestReadsGiveTheKeptHash(ChunkCase):
     """get_file and get_file_at_version are queries, which cannot hash more than a few KB: they give the hash kept."""
 
     def read_at(self, version):
-        return json.loads(_mod.get_file_at_version(json.dumps({"namespace": NS, "path": "frontend/one.js",
-                                                                "version": version})))
+        return call("get_file_at_version", namespace=NS, path="frontend/one.js", version=version)
 
     def test_every_version_is_read_with_the_hash_and_source_kept_for_it(self):
         self.store(NS, "frontend/one.js", b"first")
@@ -246,7 +238,7 @@ class TestReadsGiveTheKeptHash(ChunkCase):
         _save_meta(NS, meta)
         with mock.patch.object(_mod.hashlib, "sha256", side_effect=AssertionError("hashed in a query")):
             first, second = self.read_at(1), self.read_at(2)
-            current = json.loads(_mod.get_file(json.dumps({"namespace": NS, "path": "frontend/one.js"})))
+            current = call("get_file", namespace=NS, path="frontend/one.js")
         self.assertEqual((first["sha256"], first["sha256_source"]), ("stated", "uploader"))
         self.assertEqual(base64.b64decode(first["content_b64"]), b"first")
         kept = (hashlib.sha256(b"second").hexdigest(), "registry")
@@ -259,7 +251,7 @@ class TestReadsGiveTheKeptHash(ChunkCase):
         meta["files"]["frontend/one.js"].update(sha256="")
         del meta["files"]["frontend/one.js"]["sha256_source"]
         _save_meta(NS, meta)
-        current = json.loads(_mod.get_file(json.dumps({"namespace": NS, "path": "frontend/one.js"})))
+        current = call("get_file", namespace=NS, path="frontend/one.js")
         self.assertEqual((current["sha256"], current["sha256_source"]), ("", "unknown"))
 
 
